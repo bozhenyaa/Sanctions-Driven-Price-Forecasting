@@ -4,7 +4,7 @@ A Python-based project exploring the impact of financial news sentiment and econ
 
 **Research question:** Do daily news sentiment and sanctions announcements (OFAC, EU) improve next-day and next-week forecasts of defence-stock returns and commodity prices. If so, how much?
 
-**Team:** Aranza Itzel Morales Zurita · Claudia Citlali Barco Núñez · Bozhena Pushkar
+**Team:** Aranza Itzel Morales Zurita · Claudia Citlali Barco Núñez · Bozhena Pushkar.
 **Method:** CRISP-DM, Python
 
 ## Data sources and references
