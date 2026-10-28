@@ -1,0 +1,11 @@
+start: "2022-01-01"
+end: "2026-10-28"
+tickers:
+  LMT: "LMT"
+  RTX: "RTX"
+  NOC: "NOC"
+  RHM: "RHM.DE"
+  ITA: "ITA"
+  BRENT: "BZ=F"
+  TTF_GAS: "TTF=F"
+  WHEAT: "ZW=F"
