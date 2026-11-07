@@ -1,0 +1,144 @@
+"""Offline checks: no internet needed. Run with:  python -m pytest -q
+
+They use small fake pages that copy the structure of the real OFAC / Council
+pages, and synthetic prices, to check the logic (parsing, alignment, CAR, models).
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import config  # noqa: E402
+from src import event_study as es  # noqa: E402
+from src import events as ev  # noqa: E402
+from src import features_models as fm  # noqa: E402
+from src import prices as px  # noqa: E402
+from src import sanctions_eu, sanctions_ofac  # noqa: E402
+
+LISTING_HTML = """
+<div><a href="https://ofac.treasury.gov/recent-actions/20220324">Russia-related Designations; Issuance of Russia-related General License</a>
+<span>March 24, 2022 - <a href="https://ofac.treasury.gov/recent-actions/sanctions-list-updates">Sanctions List Updates</a></span></div>
+<div><a href="/recent-actions/20220308">Issuance of Russia-related Executive Order</a>
+<span>March 08, 2022 - <a href="/recent-actions/regulations-and-guidance">Regulations and Guidance</a></span></div>
+<div><a href="/recent-actions/20220301_33">Settlement Agreement with Example Corp.</a>
+<span>March 01, 2022 - <a href="/recent-actions/enforcement-actions">Enforcement Actions</a></span></div>
+<ul><li><a href="/recent-actions?page=0">1</a></li><li><a href="/recent-actions?page=318">319</a></li></ul>
+<a href="/recent-actions">Recent Actions</a>
+"""
+
+ACTION_HTML = """
+<h1>Russia-related Designations</h1>
+Recent Actions Body
+<p>The following entities have been added to OFAC's SDN List:</p>
+<p>ALPHA OIL LLC, Moscow, Russia [RUSSIA-EO14024].</p>
+<p>BETA BANK, Moscow, Russia [RUSSIA-EO14024] (Linked To: ALPHA OIL LLC).</p>
+<p>The following deletions have been made to OFAC's SDN List:</p>
+<p>GAMMA, Minsk, Belarus (individual) [BELARUS].</p>
+<p>* * *</p>
+<p>Unrelated Administrative List Changes: None</p>
+Filter by Category
+"""
+
+COUNCIL_HTML = """
+<a href="/en/press/press-releases/2022/03/15/russia-s-military-aggression-against-ukraine-fourth-eu-package-of-sectoral-and-individual-measures/">Fourth EU package of sectoral and individual measures</a>
+<a href="/de/press/press-releases/2022/03/15/x-sanctions/">German copy</a>
+<a href="/en/press/press-releases/2022/07/26/russia-council-prolongs-restrictive-measures/">Council prolongs restrictive measures</a>
+<a href="/en/press/press-releases/2022/05/05/a-cooking-event/">Informal cooking event</a>
+"""
+
+
+def synthetic_prices(seed=0, n=400):
+    idx = pd.bdate_range("2021-03-01", periods=n)
+    rng = np.random.default_rng(seed)
+    spy = rng.normal(0.0004, 0.01, n)
+    data = {"SPY": spy, "^STOXX50E": spy * 0.8 + rng.normal(0, 0.005, n), "^FTSE": spy * 0.7 + rng.normal(0, 0.005, n)}
+    for t in config.ASSETS["defence"]:
+        data[t] = 0.9 * spy + rng.normal(0, 0.008, n)
+    for t in config.ASSETS["commodity"]:
+        data[t] = rng.normal(0, 0.02, n)
+    rets = pd.DataFrame(data, index=idx)
+    # planted effect: defence stocks jump on the day after 2022-03-15 (EU fourth package)
+    day = idx[idx.searchsorted(pd.Timestamp("2022-03-15"))]
+    rets.loc[day, ["LMT", "RTX", "NOC"]] += 0.06
+    return 100 * (1 + rets).cumprod()
+
+
+def test_ofac_listing_parser():
+    rows = sanctions_ofac.parse_listing(LISTING_HTML)
+    assert [r["date"].strftime("%Y-%m-%d") for r in rows] == ["2022-03-24", "2022-03-08", "2022-03-01"]
+    assert rows[0]["category"] == "sanctions-list-updates"
+    assert rows[1]["url"] == "https://ofac.treasury.gov/recent-actions/20220308"
+    assert sanctions_ofac.last_page_index(LISTING_HTML) == 318
+
+
+def test_ofac_action_parser():
+    out = sanctions_ofac.parse_action_page(ACTION_HTML)
+    assert out["n_added"] == 2 and out["n_removed"] == 1
+    assert "RUSSIA-EO14024" in out["tags"] and "BELARUS" in out["tags"]
+
+
+def test_title_classification():
+    f = ev.classify_title("Iran-related Designations; Belarus Designations Removals; Issuance of Russia-related General Licenses")
+    assert f["is_designation"] and f["is_removal"] and f["is_general_license"]
+    assert ev.classify_title("Settlement Agreement with X")["is_enforcement"]
+    assert ev.direction_from_flags(True, True, True) == "mixed"
+    assert ev.tag_programs("Russia-related Designations", "") == "Russia"
+    assert ev.tag_programs("Designations", "IRAN-EO13902;DPRK3") == "Iran;North Korea"
+    assert "energy" in ev.tag_sectors("ban on Russian oil and LNG imports")
+    assert "energy" not in ev.tag_sectors("soil and foil")
+
+
+def test_council_parser():
+    df = sanctions_eu.parse_press_links(COUNCIL_HTML)
+    assert len(df) == 2                       # German copy and cooking page ignored
+    assert df.loc[df["date"] == "2022-03-15", "tightening"].iloc[0] == 1
+    assert df.loc[df["date"] == "2022-07-26", "include"].iloc[0] == 0   # renewal
+
+
+def test_alignment_rolls_weekend_forward():
+    idx = pd.bdate_range("2022-03-01", "2022-03-31")
+    assert ev.align_to_trading_day("2022-03-12", idx) == pd.Timestamp("2022-03-14")   # Saturday -> Monday
+    assert ev.align_to_trading_day("2022-03-15", idx) == pd.Timestamp("2022-03-15")
+    assert ev.align_to_trading_day("2022-03-15", idx, after_close=True) == pd.Timestamp("2022-03-16")
+    assert pd.isna(ev.align_to_trading_day("2022-04-15", idx))
+
+
+def test_manual_eu_calendar_loads():
+    df = sanctions_eu.build_eu_events("2022-03-01", "2022-03-31")
+    assert set(df["date"].dt.strftime("%m-%d")) >= {"03-02", "03-09", "03-15"}
+
+
+def test_event_study_detects_planted_effect_and_models_run():
+    prices = synthetic_prices()
+    eu = ev.standardise_eu(sanctions_eu.build_eu_events("2022-03-01", "2022-03-31"))
+    eu["direction"] = [ev.direction_from_flags(t, e, False) for t, e in zip(eu["tightening"], eu["easing"])]
+    eu["event_id"] = [f"EU-{i}" for i in range(len(eu))]
+    events = ev.filter_relevant(eu)
+    assert len(events) >= 3
+    assets = [a for g in config.ASSETS.values() for a in g]
+    aligned = ev.align_events(events, prices, assets)
+    cars = es.attach_event_info(es.run_event_study(aligned, prices), events)
+    assert not cars.empty
+    lmt = cars[(cars.asset == "LMT") & (cars.window == "[0,1]") & (cars.date == "2022-03-15")]
+    other = cars[(cars.asset == "GD") & (cars.window == "[0,1]") & (cars.date == "2022-03-15")]
+    assert lmt["car"].iloc[0] > 0.04 > abs(other["car"].iloc[0])      # planted +6% found, control not
+    summary = es.summarize_cars(cars)
+    assert {"mean_car", "t_stat", "n"} <= set(summary.columns)
+    by_sector = es.summarize_cars(es.explode_sectors(cars), by=("asset", "sector", "direction", "window"))
+    assert "energy" in set(by_sector["sector"])
+
+    panel = fm.build_panel(prices, aligned.merge(events, on="event_id"), None, "2022-03-01", "2022-03-31")
+    res = fm.evaluate(panel)
+    assert {"price_only", "price+sanctions"} <= set(res["feature_set"])
+
+    sent = pd.DataFrame({"date": pd.bdate_range("2022-03-01", "2022-03-31"), "sentiment": 0.1})
+    panel = fm.build_panel(prices, aligned.merge(events, on="event_id"), sent, "2022-03-01", "2022-03-31")
+    assert "price+sentiment+sanctions" in set(fm.evaluate(panel)["feature_set"])
+
+
+def test_price_audit():
+    audit = px.audit_prices(synthetic_prices())
+    assert {"ticker", "missing_pct", "days_over_10pct"} <= set(audit.columns)
