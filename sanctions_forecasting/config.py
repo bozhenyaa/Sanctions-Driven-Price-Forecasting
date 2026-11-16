@@ -26,8 +26,17 @@ FORWARD_BUFFER_DAYS = 20  # extra calendar days after END (needed for next-day /
 # --------------------------------------------------------------------------
 # Assets (Yahoo Finance tickers)
 # --------------------------------------------------------------------------
+# Use sanctions-relevant sectors rather than a generic defence basket alone:
+#   * defence = military contractors exposed to arms / security restrictions
+#   * energy = oil & gas majors sensitive to embargoes and trade restrictions
+#   * finance = banks and brokers exposed to sanctions, cross-border capital controls
+#   * metals = miners / industrial materials sensitive to export restrictions
+#   * commodity = direct commodity futures for energy and agricultural inputs
 ASSETS = {
-    "defence": ["LMT", "RTX", "NOC", "GD", "ITA", "RHM.DE", "BA.L"],
+    "defence": ["LMT", "RTX", "NOC", "GD", "BA", "HII", "LDOS"],
+    "energy": ["XOM", "CVX", "COP", "EOG", "SLB", "BP", "SHEL", "TOT"],
+    "finance": ["JPM", "C", "GS", "MS", "HSBC", "UBS"],
+    "metals": ["FCX", "VALE", "NEM", "BHP", "RIO", "AA"],
     "commodity": ["BZ=F", "CL=F", "NG=F", "TTF=F", "ZW=F"],
 }
 BENCHMARKS = ["SPY", "^STOXX50E", "^FTSE"]
