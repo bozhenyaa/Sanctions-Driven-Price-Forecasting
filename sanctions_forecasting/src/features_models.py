@@ -1,18 +1,15 @@
-"""Daily feature table and the 'does news / sanctions add value?' comparison.
+"""Leakage-safe market, sanctions, and GDELT-news features.
 
-Timing rule: every feature at row t only uses information available at the
-close of trading day t. The targets are the NEXT day's return (fwd1) and the
-return over the next five trading days (fwd5). Train/test is split by time
-(never randomly), with a small embargo so overlapping 5-day targets do not leak.
-
-Sentiment input: data/processed/sentiment_daily.csv with columns
-    date, sentiment            (one score per day), or
-    date, ticker, sentiment    (one score per day and asset)
-built from news published up to the close of that day.
+The GDELT input is the daily gold table created from the BigQuery export used
+in ``DM&ML_Prueba1_un_mes.ipynb``.  Its dates represent *availability* at the
+New York close: after-close and non-trading-day news are mapped to the next
+trading day for each asset here.  Thus a row at day ``t`` never uses news that
+became available after the close used to calculate its price feature.
 """
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -23,119 +20,231 @@ from sklearn.preprocessing import StandardScaler
 
 import config
 
+
 log = logging.getLogger(__name__)
 
+# Retained for backwards-compatible model labels and externally supplied daily
+# sentiment files.  GDELT's ``news_tone`` is assigned to ``sent``.
 SENTIMENT_COLS = ["sent", "sent_roll3"]
+GDELT_BASE_COLS = [
+    "news_count", "news_source_count", "news_tone", "news_positive", "news_negative",
+    "news_polarity", "news_activity_density", "news_self_group_density", "news_word_count",
+    "news_english_share", "news_sanctions_share", "news_military_share",
+    "news_armedconflict_share", "news_env_oil_share", "news_env_naturalgas_share",
+]
+NEWS_COLS = [*SENTIMENT_COLS, *GDELT_BASE_COLS, "news_count_roll3", "news_tone_roll3"]
 SANCTION_COLS = ["ev_n", "ev_tight", "ev_ease", "ev_designated", "ev_tight_5d", "ev_days_since"]
 
 
-def load_sentiment(path=None) -> pd.DataFrame | None:
-    path = path or config.SENTIMENT_FILE
+def load_news_features(path: str | Path | None = None) -> pd.DataFrame | None:
+    """Load gold daily GDELT features or a legacy ``date, sentiment`` table.
+
+    The standard path is ``data/gold/news/news_daily.csv``.  A ``ticker``
+    column remains supported for an externally curated asset-specific series.
+    """
+    path = Path(path or config.GOLD_NEWS)
     try:
-        df = pd.read_csv(path, parse_dates=["date"])
+        news = pd.read_csv(path, parse_dates=["date"])
     except FileNotFoundError:
-        log.warning("No sentiment file at %s: sentiment models will be skipped.", path)
+        log.warning("No daily GDELT/news file at %s: news models will be skipped.", path)
         return None
-    return df
+    if "date" not in news.columns:
+        raise ValueError(f"News feature file must contain a date column: {path}")
+    if not ({"sentiment", "news_tone", "sent"} & set(news.columns)):
+        raise ValueError(f"News feature file needs sentiment, sent, or news_tone: {path}")
+    news["date"] = pd.to_datetime(news["date"], errors="coerce").dt.normalize()
+    news = news.loc[news["date"].notna()].copy()
+    return news
 
 
-def _event_features(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.DataFrame:
+def load_sentiment(path: str | Path | None = None) -> pd.DataFrame | None:
+    """Compatibility alias for callers that still use the old function name."""
+    return load_news_features(path)
+
+
+def _event_features(index: pd.DatetimeIndex, events: pd.DataFrame) -> pd.DataFrame:
     """Sanctions features per trading day for one asset."""
-    if ev.empty:
+    if events.empty:
         daily = pd.DataFrame(0.0, index=index, columns=["ev_n", "ev_tight", "ev_ease", "ev_designated"])
     else:
-        ev = ev.assign(tightening=ev["tightening"].astype(int), easing=ev["easing"].astype(int),
-                       n_designated=ev["n_designated"].fillna(0))
-        daily = ev.groupby("event_day").agg(ev_n=("event_id", "count"), ev_tight=("tightening", "sum"),
-                                            ev_ease=("easing", "sum"), ev_designated=("n_designated", "sum"))
+        events = events.assign(
+            tightening=events["tightening"].astype(int),
+            easing=events["easing"].astype(int),
+            n_designated=events["n_designated"].fillna(0),
+        )
+        daily = events.groupby("event_day").agg(
+            ev_n=("event_id", "count"), ev_tight=("tightening", "sum"),
+            ev_ease=("easing", "sum"), ev_designated=("n_designated", "sum"),
+        )
         daily = daily.reindex(index).fillna(0.0)
     daily["ev_tight_5d"] = daily["ev_tight"].rolling(5, min_periods=1).sum()
-    pos = np.arange(len(daily), dtype=float)
-    last_event = pd.Series(np.where(daily["ev_n"].values > 0, pos, np.nan), index=index).ffill()
-    daily["ev_days_since"] = (pos - last_event.values)
+    positions = np.arange(len(daily), dtype=float)
+    last_event = pd.Series(np.where(daily["ev_n"].values > 0, positions, np.nan), index=index).ffill()
+    daily["ev_days_since"] = (positions - last_event.values)
     daily["ev_days_since"] = daily["ev_days_since"].fillna(30).clip(upper=30)
     return daily
 
 
-def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, sentiment: pd.DataFrame | None,
+def _aggregate_news_by_date(news: pd.DataFrame) -> pd.DataFrame:
+    """Collapse duplicate source rows while respecting count vs. score fields."""
+    data = news.copy()
+    data["date"] = pd.to_datetime(data["date"], errors="coerce").dt.normalize()
+    data = data.loc[data["date"].notna()].copy()
+    if data.empty:
+        return pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
+    numeric = [
+        column for column in data.columns
+        if column not in {"date", "ticker"} and pd.api.types.is_numeric_dtype(data[column])
+    ]
+    # CSV columns may have been read as text in a user-provided legacy file.
+    for column in data.columns:
+        if column in {"date", "ticker"} or column in numeric:
+            continue
+        coerced = pd.to_numeric(data[column], errors="coerce")
+        if coerced.notna().any():
+            data[column] = coerced
+            numeric.append(column)
+    if not numeric:
+        return pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
+    aggregations = {column: ("sum" if column.endswith("_count") else "mean") for column in numeric}
+    return data.groupby("date", sort=True).agg(aggregations)
+
+
+def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | None,
+                                 asset: str) -> pd.DataFrame:
+    """Map available calendar dates to an asset's next actual trading session."""
+    empty = pd.DataFrame(0.0, index=index, columns=GDELT_BASE_COLS)
+    if news is None or news.empty or index.empty:
+        empty["sent"] = 0.0
+        empty["sent_roll3"] = 0.0
+        empty["news_count_roll3"] = 0.0
+        empty["news_tone_roll3"] = 0.0
+        return empty
+
+    selected = news.copy()
+    if "ticker" in selected.columns:
+        selected = selected[selected["ticker"].astype(str).str.upper() == asset.upper()]
+    daily = _aggregate_news_by_date(selected)
+    if daily.empty:
+        empty["sent"] = 0.0
+        empty["sent_roll3"] = 0.0
+        empty["news_count_roll3"] = 0.0
+        empty["news_tone_roll3"] = 0.0
+        return empty
+
+    valid = daily.index.searchsorted(index.min(), side="left")
+    daily = daily.iloc[valid:]
+    positions = index.searchsorted(daily.index, side="left")
+    usable = positions < len(index)
+    daily = daily.iloc[usable].copy()
+    daily.index = index[positions[usable]]
+    # Weekend/holiday news and any same-session source rows now share one
+    # trading date. Counts add up; all other GDELT metrics remain means.
+    aggregations = {column: ("sum" if column.endswith("_count") else "mean") for column in daily.columns}
+    daily = daily.groupby(level=0, sort=True).agg(aggregations)
+
+    aligned = empty.copy()
+    for column in GDELT_BASE_COLS:
+        if column in daily:
+            aligned[column] = daily[column].reindex(index).fillna(0.0)
+    # Daily GDELT output calls the tone ``sentiment`` for compatibility.  A
+    # user-created legacy daily file may instead call it ``sent``.
+    sentiment_col = next((column for column in ("sent", "sentiment", "news_tone") if column in daily), None)
+    aligned["sent"] = daily[sentiment_col].reindex(index).fillna(0.0) if sentiment_col else 0.0
+    aligned["sent_roll3"] = aligned["sent"].rolling(3, min_periods=1).mean()
+    aligned["news_count_roll3"] = aligned["news_count"].rolling(3, min_periods=1).sum()
+    aligned["news_tone_roll3"] = aligned["news_tone"].rolling(3, min_periods=1).mean()
+    return aligned
+
+
+def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.DataFrame | None,
                 start, end, lags: int | None = None) -> pd.DataFrame:
-    """Stack all assets into one table (index = date) restricted to [start, end]."""
+    """Stack retained assets into a date-indexed, model-ready gold panel."""
     lags = lags or config.LAGS
     frames = []
+    # A legacy `date, sentiment` file remains supported, but should not be
+    # labelled as a full GDELT ablation simply because zero-filled columns were
+    # added for alignment.
+    has_gdelt_features = news is not None and any(column in news.columns for column in GDELT_BASE_COLS)
     for asset_type, assets in config.ASSETS.items():
         for asset in assets:
             if asset not in prices.columns:
                 continue
-            p = prices[asset].dropna()
-            r = p.pct_change()
-            df = pd.DataFrame({"ret": r})
-            for k in range(1, lags + 1):
-                df[f"ret_lag{k}"] = r.shift(k)
-            df["fwd1"] = r.shift(-1)
-            df["fwd5"] = p.shift(-5) / p - 1
+            series = prices[asset].dropna()
+            returns = series.pct_change(fill_method=None)
+            frame = pd.DataFrame({"ret": returns})
+            for lag in range(1, lags + 1):
+                frame[f"ret_lag{lag}"] = returns.shift(lag)
+            frame["fwd1"] = returns.shift(-1)
+            frame["fwd5"] = series.shift(-5) / series - 1
 
-            ev = aligned_events[aligned_events["asset"] == asset].dropna(subset=["event_day"])
-            df = df.join(_event_features(df.index, ev))
-
-            if sentiment is not None:
-                s = sentiment
-                if "ticker" in s.columns:
-                    s = s[s["ticker"] == asset]
-                s = s.groupby("date")["sentiment"].mean()
-                df["sent"] = s.reindex(df.index).fillna(0.0)
-                df["sent_roll3"] = df["sent"].rolling(3, min_periods=1).mean()
-            df["asset"], df["asset_type"] = asset, asset_type
-            frames.append(df.loc[pd.Timestamp(start):pd.Timestamp(end)])
+            events = aligned_events[aligned_events["asset"] == asset].dropna(subset=["event_day"])
+            frame = frame.join(_event_features(frame.index, events))
+            if news is not None:
+                aligned_news = _align_news_to_trading_days(frame.index, news, asset)
+                frame = frame.join(aligned_news[NEWS_COLS if has_gdelt_features else SENTIMENT_COLS])
+            frame["asset"], frame["asset_type"] = asset, asset_type
+            frames.append(frame.loc[pd.Timestamp(start):pd.Timestamp(end)])
+    if not frames:
+        return pd.DataFrame()
     panel = pd.concat(frames)
     return panel.dropna(subset=["ret", f"ret_lag{lags}", "fwd1"])
 
 
 def feature_sets(panel: pd.DataFrame, lags: int | None = None) -> dict[str, list[str]]:
+    """Feature-set ablations, retaining old sentiment labels for comparability."""
     lags = lags or config.LAGS
-    price = [f"ret_lag{k}" for k in range(1, lags + 1)]
+    price = [f"ret_lag{lag}" for lag in range(1, lags + 1)]
     sets = {"price_only": price, "price+sanctions": price + SANCTION_COLS}
-    if "sent" in panel.columns:
+    if set(SENTIMENT_COLS).issubset(panel.columns):
         sets["price+sentiment"] = price + SENTIMENT_COLS
         sets["price+sentiment+sanctions"] = price + SENTIMENT_COLS + SANCTION_COLS
+    rich_news = [column for column in NEWS_COLS if column in panel.columns]
+    # At least one GDELT-specific feature beyond the legacy sentiment pair.
+    if any(column.startswith("news_") for column in rich_news):
+        sets["price+gdelt_news"] = price + rich_news
+        sets["price+gdelt_news+sanctions"] = price + rich_news + SANCTION_COLS
     return sets
 
 
 def evaluate(panel: pd.DataFrame, horizons=None, train_frac: float | None = None) -> pd.DataFrame:
-    """Compare feature sets on a time-based split, separately for each asset group."""
+    """Compare feature sets chronologically, with an embargo for overlapping targets."""
     horizons = horizons or config.HORIZONS
     train_frac = train_frac or config.TRAIN_FRAC
     rows = []
-    for group, gdf in panel.groupby("asset_type"):
-        dates = np.sort(gdf.index.unique())
-        n_tr = int(len(dates) * train_frac)
-        if n_tr < 3 or n_tr >= len(dates):
+    for group, group_frame in panel.groupby("asset_type"):
+        dates = np.sort(group_frame.index.unique())
+        n_train_dates = int(len(dates) * train_frac)
+        if n_train_dates < 3 or n_train_dates >= len(dates):
             log.warning("Group %s has too few dates for a split (%d).", group, len(dates))
             continue
-        for h in horizons:
-            target = f"fwd{h}"
-            d = gdf.dropna(subset=[target])
-            train = d[d.index < dates[max(n_tr - h, 0)]]   # embargo: drop the last h training days
-            test = d[d.index >= dates[n_tr]]
+        for horizon in horizons:
+            target = f"fwd{horizon}"
+            data = group_frame.dropna(subset=[target])
+            train = data[data.index < dates[max(n_train_dates - horizon, 0)]]
+            test = data[data.index >= dates[n_train_dates]]
             if len(train) < 10 or len(test) < 3:
                 continue
-            y_tr_cls, y_te_cls = (train[target] > 0).astype(int), (test[target] > 0).astype(int)
-            majority = int(y_tr_cls.mean() >= 0.5)
-            for name, cols in feature_sets(panel).items():
-                row = {"group": group, "horizon": h, "feature_set": name,
-                       "n_train": len(train), "n_test": len(test),
-                       "majority_acc": round(float((y_te_cls == majority).mean()), 3)}
-                if y_tr_cls.nunique() == 2:
-                    clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
-                    clf.fit(train[cols], y_tr_cls)
-                    row["acc"] = round(float((clf.predict(test[cols]) == y_te_cls).mean()), 3)
-                    if y_te_cls.nunique() == 2:
-                        row["auc"] = round(float(roc_auc_score(y_te_cls, clf.predict_proba(test[cols])[:, 1])), 3)
-                reg = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
-                reg.fit(train[cols], train[target])
-                pred = reg.predict(test[cols])
-                row["rmse"] = round(float(np.sqrt(np.mean((test[target] - pred) ** 2))), 5)
+            y_train_class, y_test_class = (train[target] > 0).astype(int), (test[target] > 0).astype(int)
+            majority = int(y_train_class.mean() >= 0.5)
+            for name, columns in feature_sets(panel).items():
+                row = {
+                    "group": group, "horizon": horizon, "feature_set": name,
+                    "n_train": len(train), "n_test": len(test),
+                    "majority_acc": round(float((y_test_class == majority).mean()), 3),
+                }
+                if y_train_class.nunique() == 2:
+                    classifier = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+                    classifier.fit(train[columns], y_train_class)
+                    row["acc"] = round(float((classifier.predict(test[columns]) == y_test_class).mean()), 3)
+                    if y_test_class.nunique() == 2:
+                        row["auc"] = round(float(roc_auc_score(y_test_class, classifier.predict_proba(test[columns])[:, 1])), 3)
+                regressor = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
+                regressor.fit(train[columns], train[target])
+                prediction = regressor.predict(test[columns])
+                row["rmse"] = round(float(np.sqrt(np.mean((test[target] - prediction) ** 2))), 5)
                 row["rmse_predict_zero"] = round(float(np.sqrt(np.mean(test[target] ** 2))), 5)
-                row["dir_acc"] = round(float((np.sign(pred) == np.sign(test[target])).mean()), 3)
+                row["dir_acc"] = round(float((np.sign(prediction) == np.sign(test[target])).mean()), 3)
                 row["note"] = "tiny test sample: indicative only" if len(test) < 30 else ""
                 rows.append(row)
     return pd.DataFrame(rows)

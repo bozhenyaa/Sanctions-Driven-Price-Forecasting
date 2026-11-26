@@ -1,11 +1,83 @@
-start: "2022-01-01"
-end: "2026-10-28"
-tickers:
-  LMT: "LMT"
-  RTX: "RTX"
-  NOC: "NOC"
-  RHM: "RHM.DE"
-  ITA: "ITA"
-  BRENT: "BZ=F"
-  TTF_GAS: "TTF=F"
-  WHEAT: "ZW=F"
+# The analysis window and instrument universe are deliberately kept outside
+# the Python code. Change this file when the research period or universe
+# changes, then rerun the pipeline.
+analysis:
+  start: "2022-01-01"
+  end: "2026-10-28"
+  price_history_days: 260
+  price_forward_days: 20
+
+# These are the only instruments retained from yfinance.ipynb. Keys are the
+# stable column names used throughout bronze, silver and gold; `yahoo` is the
+# symbol sent to Yahoo Finance.
+instruments:
+  LMT:
+    yahoo: "LMT"
+    group: defence
+    benchmark: SPY
+  RTX:
+    yahoo: "RTX"
+    group: defence
+    benchmark: SPY
+  NOC:
+    yahoo: "NOC"
+    group: defence
+    benchmark: SPY
+  RHM:
+    yahoo: "RHM.DE"
+    group: defence
+    benchmark: "^STOXX50E"
+  ITA:
+    yahoo: "ITA"
+    group: defence
+    benchmark: SPY
+  BRENT:
+    yahoo: "BZ=F"
+    group: commodity
+    benchmark:
+  TTF_GAS:
+    yahoo: "TTF=F"
+    group: commodity
+    benchmark:
+  WHEAT:
+    yahoo: "ZW=F"
+    group: commodity
+    benchmark:
+
+benchmarks:
+  SPY: "SPY"
+  "^STOXX50E": "^STOXX50E"
+
+# The BigQuery query in src/DM&ML_Prueba1_un_mes.ipynb applies these filters.
+# Put one or more exported GDELT CSV files in data/bronze/news/gdelt/.
+news:
+  timezone: "America/New_York"
+  market_close: "16:00"
+  min_word_count: 100
+  sources:
+    - apnews.com
+    - dw.com
+    - euronews.com
+    - marketwatch.com
+    - theguardian.com
+    - bbc.co.uk
+    - bbc.com
+    - reuters.com
+    - france24.com
+    - handelsblatt.com
+    - aljazeera.com
+    - politico.eu
+    - ft.com
+    - bloomberg.com
+  themes:
+    - SANCTIONS
+    - MILITARY
+    - ARMEDCONFLICT
+    - ENV_OIL
+    - ENV_NATURALGAS
+    - ECON_OILPRICE
+    - WB_539_OIL_AND_GAS_POLICY_STRATEGY_AND_INSTITUTIONS
+    - TAX_WEAPONS_GUN
+    - TAX_WEAPONS_BOMB
+    - WB_549_OIL_AND_GAS_SYSTEMS
+    - POLITICAL_TURMOIL

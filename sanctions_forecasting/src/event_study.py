@@ -64,7 +64,7 @@ def run_event_study(aligned: pd.DataFrame, prices: pd.DataFrame, windows=None, e
                     car = float(ab.sum()) if np.all(np.isfinite(ab)) else np.nan
                 out.append({"event_id": r.event_id, "asset": asset, "event_day": r.event_day,
                             "window": f"[{a_},{b_}]", "car": car, "beta": beta, "alpha": alpha})
-    return pd.DataFrame(out)
+    return pd.DataFrame(out, columns=["event_id", "asset", "event_day", "window", "car", "beta", "alpha"])
 
 
 def attach_event_info(cars: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:

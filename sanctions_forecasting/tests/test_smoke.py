@@ -123,7 +123,7 @@ def test_event_study_detects_planted_effect_and_models_run():
     cars = es.attach_event_info(es.run_event_study(aligned, prices), events)
     assert not cars.empty
     lmt = cars[(cars.asset == "LMT") & (cars.window == "[0,1]") & (cars.date == "2022-03-15")]
-    other = cars[(cars.asset == "GD") & (cars.window == "[0,1]") & (cars.date == "2022-03-15")]
+    other = cars[(cars.asset == "ITA") & (cars.window == "[0,1]") & (cars.date == "2022-03-15")]
     assert lmt["car"].iloc[0] > 0.04 > abs(other["car"].iloc[0])      # planted +6% found, control not
     summary = es.summarize_cars(cars)
     assert {"mean_car", "t_stat", "n"} <= set(summary.columns)

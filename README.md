@@ -19,6 +19,18 @@ A Python-based project exploring the impact of financial news sentiment and econ
 | FNSPID | Dataset and code | Reference news and price dataset, scraper | [Overview](https://github.com/Zdong104/FNSPID_Financial_News_Dataset) · [Paper](https://arxiv.org/abs/2402.06698) | Reviewed |
 | Global Sanctions Data Base | Dataset | Historical context on sanctions | [GSDB](https://globalsanctionsdatabase.com/) | Reviewed |
 
+## Pipeline
+
+The runnable pipeline and its data contract are documented in
+[`sanctions_forecasting/PIPELINE.md`](sanctions_forecasting/PIPELINE.md). The
+analysis dates, retained eight-instrument universe, Yahoo symbols, and GDELT
+filters are configured in [`config/config.yaml`](config/config.yaml).
+
+Data use a bronze/silver/gold layout under `data/`: source-shaped Yahoo,
+GDELT, and web inputs in bronze; cleaned prices, articles, and sanctions tables
+in silver; and daily news features, model panels, quality checks, event studies,
+and model outputs in gold.
+
 ## Sprint status
 - [x] Literature and dataset review
 - [ ] Download and tokenise GDELT news

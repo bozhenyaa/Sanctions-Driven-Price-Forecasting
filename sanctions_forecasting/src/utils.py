@@ -40,5 +40,11 @@ def fetch_cached(url: str, cache_path: Path, params: dict | None = None, refresh
 
 
 def ensure_dirs() -> None:
-    for d in (config.DATA_RAW, config.DATA_PROCESSED, config.DATA_MANUAL, config.OUTPUTS):
+    for d in (
+        config.DATA_BRONZE, config.DATA_SILVER, config.DATA_GOLD, config.DATA_MANUAL,
+        config.BRONZE_PRICES.parent, config.BRONZE_NEWS, config.BRONZE_WEB,
+        config.SILVER_PRICES.parent, config.SILVER_NEWS.parent, config.SILVER_SANCTIONS,
+        config.GOLD_NEWS.parent, config.GOLD_FEATURES, config.GOLD_EVENT_STUDY,
+        config.GOLD_MODELS, config.GOLD_QUALITY,
+    ):
         d.mkdir(parents=True, exist_ok=True)

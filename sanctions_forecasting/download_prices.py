@@ -8,8 +8,10 @@ From the ``sanctions_forecasting`` directory:
     python download_prices.py
     python download_prices.py --start 2020-01-01 --end 2026-10-28
 
-The output is ``data/raw/prices.csv``: one Date column and one Yahoo Finance
-ticker-symbol column per asset and benchmark configured in ``config.py``.
+The output is the bronze table ``data/bronze/prices/yahoo_adjusted_close.csv``
+and the matching silver price/return tables.  Columns use the stable analytical
+identifiers configured in ``config/config.yaml`` (for example ``BRENT`` rather
+than Yahoo's ``BZ=F``).
 """
 from __future__ import annotations
 
@@ -22,15 +24,10 @@ from typing import Callable, Sequence
 import pandas as pd
 
 import config
-from src.prices import all_tickers, audit_prices
+from src.prices import all_tickers, audit_prices, write_silver_prices
 
 
 log = logging.getLogger(__name__)
-
-# Long enough to support multi-year studies while still including the pre-event
-# history needed by the pipeline's estimation window.
-DEFAULT_START = "2020-01-01"
-
 
 def normalise_prices(prices: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
     """Return a clean wide price table with a timezone-naive Date index.
@@ -102,7 +99,7 @@ def _download_once(
 def download_adjusted_closes(
     tickers: Sequence[str], start: pd.Timestamp, end: pd.Timestamp | None, downloader: Callable[..., pd.DataFrame] | None = None
 ) -> pd.DataFrame:
-    """Download closes in bulk, then retry only symbols Yahoo omitted."""
+    """Download canonical columns in bulk, then retry omitted Yahoo symbols."""
     if not tickers:
         raise ValueError("At least one ticker is required.")
 
@@ -111,18 +108,22 @@ def download_adjusted_closes(
 
         downloader = yf.download
 
-    prices = _download_once(downloader, tickers, start, end)
-    missing = [ticker for ticker in tickers if ticker not in prices or prices[ticker].dropna().empty]
+    canonical = list(tickers)
+    yahoo_symbols = [config.yahoo_symbol(ticker) for ticker in canonical]
+    prices = _download_once(downloader, yahoo_symbols, start, end)
+    prices = prices.rename(columns={config.yahoo_symbol(ticker): ticker for ticker in canonical})
+    missing = [ticker for ticker in canonical if ticker not in prices or prices[ticker].dropna().empty]
 
     # A bulk Yahoo request can occasionally omit an otherwise valid symbol.
     # Retrying just those symbols avoids discarding the successfully downloaded
     # portion of a large dataset.
     for ticker in missing:
-        retried = _download_once(downloader, [ticker], start, end)
-        if ticker in retried and not retried[ticker].dropna().empty:
-            prices[ticker] = retried[ticker]
+        yahoo_symbol = config.yahoo_symbol(ticker)
+        retried = _download_once(downloader, [yahoo_symbol], start, end)
+        if yahoo_symbol in retried and not retried[yahoo_symbol].dropna().empty:
+            prices[ticker] = retried[yahoo_symbol]
 
-    return normalise_prices(prices, tickers)
+    return normalise_prices(prices, canonical)
 
 
 def merge_prices(existing: pd.DataFrame, downloaded: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
@@ -162,16 +163,18 @@ def parse_date(value: str, option: str) -> pd.Timestamp:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--start", default=DEFAULT_START, type=lambda value: parse_date(value, "--start"),
-                        help=f"first trading date to request (default: {DEFAULT_START})")
-    parser.add_argument("--end", type=lambda value: parse_date(value, "--end"),
-                        help="last trading date to request, inclusive (default: latest available close)")
-    parser.add_argument("--output", type=Path, default=config.DATA_RAW / "prices.csv",
+    parser.add_argument("--start", default=parse_date(config.PRICE_START, "--start"),
+                        type=lambda value: parse_date(value, "--start"),
+                        help=f"first requested date, including history buffer (default: {config.PRICE_START})")
+    parser.add_argument("--end", default=parse_date(config.PRICE_END, "--end"),
+                        type=lambda value: parse_date(value, "--end"),
+                        help=f"last requested date, including target buffer (default: {config.PRICE_END})")
+    parser.add_argument("--output", type=Path, default=config.BRONZE_PRICES,
                         help="pipeline price-cache CSV to write")
-    parser.add_argument("--audit-output", type=Path, default=config.OUTPUTS / "price_audit.csv",
+    parser.add_argument("--audit-output", type=Path, default=config.GOLD_QUALITY / "price_audit.csv",
                         help="data-quality audit CSV to write")
     parser.add_argument("--tickers", nargs="+", default=all_tickers(), metavar="TICKER",
-                        help="Yahoo symbols to download (default: every pipeline asset and benchmark)")
+                        help="canonical instrument ids to download (default: retained assets and benchmarks)")
     parser.add_argument("--no-merge", action="store_true",
                         help="replace rather than retain dates already present in the output CSV")
     return parser
@@ -194,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     prices = downloaded if args.no_merge else merge_prices(read_prices(args.output, tickers), downloaded, tickers)
     write_prices(prices, args.output)
+    write_silver_prices(prices)
 
     args.audit_output.parent.mkdir(parents=True, exist_ok=True)
     audit = audit_prices(prices)

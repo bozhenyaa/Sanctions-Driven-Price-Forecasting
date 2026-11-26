@@ -223,6 +223,12 @@ __marimo__/
 data/raw/*
 data/interim/*
 data/processed/*
+data/bronze/*
+data/silver/*
+data/gold/*
 !data/raw/.gitkeep
 !data/interim/.gitkeep
 !data/processed/.gitkeep
+!data/bronze/.gitkeep
+!data/silver/.gitkeep
+!data/gold/.gitkeep

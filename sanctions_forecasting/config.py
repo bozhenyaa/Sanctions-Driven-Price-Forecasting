@@ -1,83 +1,136 @@
-"""Central settings for the sanctions + news forecasting pipeline.
+"""Configuration and canonical paths for the sanctions/news forecasting pipeline.
 
-Edit this file, not the code. Everything that is a judgement call
-(tickers, windows, relevant programs, keywords) lives here so it can be
-explained and changed in one place.
+The research-period, retained instrument universe, and GDELT filters live in
+``config/config.yaml`` at the repository root.  This module only turns that
+human-editable configuration into values used by the Python pipeline.
 """
+from __future__ import annotations
+
+from datetime import date, timedelta
 from pathlib import Path
 
-# --------------------------------------------------------------------------
-# Paths
-# --------------------------------------------------------------------------
-ROOT = Path(__file__).resolve().parent
-DATA_RAW = ROOT / "data" / "raw"
-DATA_PROCESSED = ROOT / "data" / "processed"
-DATA_MANUAL = ROOT / "data" / "manual"
-OUTPUTS = ROOT / "outputs"
+import yaml
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+ROOT = PACKAGE_ROOT.parent
+SETTINGS_FILE = ROOT / "config" / "config.yaml"
+
+
+def _load_settings() -> dict:
+    if not SETTINGS_FILE.exists():
+        raise FileNotFoundError(f"Pipeline settings not found: {SETTINGS_FILE}")
+    with SETTINGS_FILE.open(encoding="utf-8") as handle:
+        settings = yaml.safe_load(handle) or {}
+    required = {"analysis", "instruments", "benchmarks", "news"}
+    missing = required.difference(settings)
+    if missing:
+        raise ValueError(f"Missing configuration sections in {SETTINGS_FILE}: {sorted(missing)}")
+    return settings
+
+
+SETTINGS = _load_settings()
 
 # --------------------------------------------------------------------------
-# Analysis window (pilot period)
+# Canonical medallion data locations
 # --------------------------------------------------------------------------
-START = "2022-03-01"
-END = "2022-03-31"
-PRICE_BUFFER_DAYS = 260   # extra calendar days of history before START (estimation window + lags)
-FORWARD_BUFFER_DAYS = 20  # extra calendar days after END (needed for next-day / next-week targets)
+DATA = ROOT / "data"
+DATA_BRONZE = DATA / "bronze"       # immutable/source-shaped inputs
+DATA_SILVER = DATA / "silver"       # validated, standardised datasets
+DATA_GOLD = DATA / "gold"           # model-ready and presentation datasets
+DATA_MANUAL = DATA / "manual"       # curated source inputs (EU calendar)
+
+BRONZE_PRICES = DATA_BRONZE / "prices" / "yahoo_adjusted_close.csv"
+BRONZE_NEWS = DATA_BRONZE / "news" / "gdelt"
+BRONZE_WEB = DATA_BRONZE / "web"
+SILVER_PRICES = DATA_SILVER / "prices" / "prices_clean.csv"
+SILVER_RETURNS = DATA_SILVER / "prices" / "returns.csv"
+SILVER_NEWS = DATA_SILVER / "news" / "gdelt_articles.csv"
+SILVER_SANCTIONS = DATA_SILVER / "sanctions"
+GOLD_NEWS = DATA_GOLD / "news" / "news_daily.csv"
+GOLD_FEATURES = DATA_GOLD / "features"
+GOLD_EVENT_STUDY = DATA_GOLD / "event_study"
+GOLD_MODELS = DATA_GOLD / "models"
+GOLD_QUALITY = DATA_GOLD / "quality"
+
+# Compatibility aliases for the scraping modules.  New code should use the
+# explicit layer path above rather than a generic "raw" or "processed" name.
+DATA_RAW = DATA_BRONZE
+DATA_PROCESSED = DATA_SILVER
+OUTPUTS = DATA_GOLD
 
 # --------------------------------------------------------------------------
-# Assets (Yahoo Finance tickers)
+# Analysis period and prices
 # --------------------------------------------------------------------------
-# Use sanctions-relevant sectors rather than a generic defence basket alone:
-#   * defence = military contractors exposed to arms / security restrictions
-#   * energy = oil & gas majors sensitive to embargoes and trade restrictions
-#   * finance = banks and brokers exposed to sanctions, cross-border capital controls
-#   * metals = miners / industrial materials sensitive to export restrictions
-#   * commodity = direct commodity futures for energy and agricultural inputs
-ASSETS = {
-    "defence": ["LMT", "RTX", "NOC", "GD", "BA", "HII", "LDOS"],
-    "energy": ["XOM", "CVX", "COP", "EOG", "SLB", "BP", "SHEL", "TOT"],
-    "finance": ["JPM", "C", "GS", "MS", "HSBC", "UBS"],
-    "metals": ["FCX", "VALE", "NEM", "BHP", "RIO", "AA"],
-    "commodity": ["BZ=F", "CL=F", "NG=F", "TTF=F", "ZW=F"],
+ANALYSIS = SETTINGS["analysis"]
+START = str(ANALYSIS["start"])
+END = str(ANALYSIS["end"])
+PRICE_BUFFER_DAYS = int(ANALYSIS.get("price_history_days", 260))
+FORWARD_BUFFER_DAYS = int(ANALYSIS.get("price_forward_days", 20))
+PRICE_START = (date.fromisoformat(START) - timedelta(days=PRICE_BUFFER_DAYS)).isoformat()
+PRICE_END = (date.fromisoformat(END) + timedelta(days=FORWARD_BUFFER_DAYS)).isoformat()
+
+# Keys are stable analytical identifiers (for example ``BRENT``).  Yahoo
+# symbols are deliberately kept in the YAML mapping so a supplier symbol never
+# leaks into model columns or notebooks.
+INSTRUMENTS: dict[str, dict] = SETTINGS["instruments"]
+ASSETS: dict[str, list[str]] = {}
+for _asset, _details in INSTRUMENTS.items():
+    ASSETS.setdefault(str(_details["group"]), []).append(_asset)
+
+BENCHMARKS = list(SETTINGS["benchmarks"])
+YAHOO_SYMBOLS = {
+    **{name: str(details["yahoo"]) for name, details in INSTRUMENTS.items()},
+    **{name: str(symbol) for name, symbol in SETTINGS["benchmarks"].items()},
 }
-BENCHMARKS = ["SPY", "^STOXX50E", "^FTSE"]
+YAHOO_TO_CANONICAL = {symbol: name for name, symbol in YAHOO_SYMBOLS.items()}
+BENCHMARK_FOR = {"default": "SPY"}
+for _asset, _details in INSTRUMENTS.items():
+    BENCHMARK_FOR[_asset] = _details.get("benchmark")
 
-# Market-model benchmark per asset. None = constant-mean model (no benchmark),
-# which is the sensible choice for commodity futures.
-BENCHMARK_FOR = {
-    "default": "SPY",
-    "RHM.DE": "^STOXX50E",
-    "BA.L": "^FTSE",
-    "BZ=F": None,
-    "CL=F": None,
-    "NG=F": None,
-    "TTF=F": None,
-    "ZW=F": None,
-}
+
+def yahoo_symbol(name: str) -> str:
+    """Return the Yahoo Finance identifier for a canonical column name."""
+    return YAHOO_SYMBOLS.get(name, name)
+
+
+def canonical_symbol(name: str) -> str:
+    """Return the canonical column name for a Yahoo identifier, if configured."""
+    return YAHOO_TO_CANONICAL.get(name, name)
+
+
+# --------------------------------------------------------------------------
+# GDELT news collection (mirrors DM&ML_Prueba1_un_mes.ipynb)
+# --------------------------------------------------------------------------
+NEWS = SETTINGS["news"]
+NEWS_TIMEZONE = str(NEWS.get("timezone", "America/New_York"))
+NEWS_MARKET_CLOSE = str(NEWS.get("market_close", "16:00"))
+NEWS_MIN_WORD_COUNT = int(NEWS.get("min_word_count", 100))
+NEWS_SOURCES = [str(source).lower() for source in NEWS.get("sources", [])]
+NEWS_THEMES = [str(theme) for theme in NEWS.get("themes", [])]
+
+# Kept as a compatibility fallback for externally supplied daily sentiment.
+SENTIMENT_FILE = GOLD_NEWS
 
 # --------------------------------------------------------------------------
 # Event study
 # --------------------------------------------------------------------------
-EST_WINDOW = (-120, -20)                  # trading days relative to event used to fit the normal-return model
-MIN_EST_OBS = 60                          # skip events with fewer estimation observations
-CAR_WINDOWS = [(-1, 0), (0, 1), (0, 5)]   # (-1,0) = anticipation, (0,1) = reaction, (0,5) = one week
-
-# OFAC pages show a date but no time; EU press releases are often late in the day.
-# If True, an event is moved to the NEXT trading day (treated as released after the close).
+EST_WINDOW = (-120, -20)
+MIN_EST_OBS = 60
+CAR_WINDOWS = [(-1, 0), (0, 1), (0, 5)]
 AFTER_CLOSE = {"OFAC": False, "EU": False}
 
 # --------------------------------------------------------------------------
 # Which sanctions events count as relevant
 # --------------------------------------------------------------------------
-RELEVANT_PROGRAMS = ["Russia", "Belarus"]  # add "Iran", "Venezuela", ... for other periods
+RELEVANT_PROGRAMS = ["Russia", "Belarus"]
 RELEVANT_CATEGORY_SLUGS = {"sanctions-list-updates", "general-licenses", "regulations-and-guidance"}
 
 PROGRAM_NAMES = ["Russia", "Belarus", "Iran", "Venezuela", "North Korea", "Cuba", "Syria", "China",
                  "Counter Terrorism", "Counter Narcotics"]
-# Program tags found inside OFAC SDN entries, e.g. [RUSSIA-EO14024], [IRAN-EO13902], [DPRK3]
 TAG_PREFIX_TO_PROGRAM = {"RUSSIA": "Russia", "UKRAINE": "Russia", "BELARUS": "Belarus", "IRAN": "Iran",
                          "VENEZUELA": "Venezuela", "DPRK": "North Korea", "CUBA": "Cuba", "SYRIA": "Syria"}
 
-# Keywords ending in * are prefix matches; others are whole-word matches.
 SECTOR_KEYWORDS = {
     "energy": ["oil", "gas", "petroleum", "lng", "energy", "refiner*", "crude", "tanker*", "shadow fleet",
                "lukoil", "rosneft", "gazprom", "coal", "pipeline*"],
@@ -91,16 +144,12 @@ SECTOR_KEYWORDS = {
 # Models
 # --------------------------------------------------------------------------
 LAGS = 5
-HORIZONS = [1, 5]       # next-day and next-week targets
-TRAIN_FRAC = 0.7        # time-based split: first 70% of dates train, last 30% test
-SENTIMENT_FILE = DATA_PROCESSED / "sentiment_daily.csv"   # columns: date, sentiment [, ticker]
+HORIZONS = [1, 5]
+TRAIN_FRAC = 0.7
 
 # --------------------------------------------------------------------------
 # Web scraping etiquette
 # --------------------------------------------------------------------------
 USER_AGENT = "UniversityResearchProject/0.1 (student project; contact: YOUR-EMAIL@example.com)"
 REQUEST_DELAY_SECONDS = 1.0
-
-# Optional Council of the EU pages that list press releases (e.g. a sanctions timeline page).
-# Paste URLs here and run with --scrape-eu. Left empty on purpose: check the URL in your browser first.
 COUNCIL_PAGES: list[str] = []

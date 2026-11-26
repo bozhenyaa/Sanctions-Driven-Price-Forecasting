@@ -18,44 +18,46 @@ ablation comparison of price-only, sanctions, and (when available) sentiment
 features. See [README.md](README.md) and
 [run_pipeline.py](sanctions_forecasting/run_pipeline.py).
 
-### DL-002 - Begin with a March 2022 pilot
+### DL-002 - Configure the analysis period outside the code
 
-**Decision.** Use 1-31 March 2022 as the initial analysis window, with 260
-calendar days of price history before it and 20 calendar days after it.
+**Decision.** Use the analysis period in `config/config.yaml` (currently
+1 January 2022 through 28 October 2026), with 260 calendar days of price
+history before it and 20 calendar days after it.
 
 **Rationale.** The extra history supports the event-study estimation window and
-return lags; the forward buffer supports one- and five-day targets. Results from
-this small pilot are explicitly indicative rather than conclusive. See
-[config.py](sanctions_forecasting/config.py) and
+return lags; the forward buffer supports one- and five-day targets. Keeping the
+period in a versioned configuration makes a future study-window change explicit.
+See [config/config.yaml](config/config.yaml) and
 [PIPELINE.md](sanctions_forecasting/PIPELINE.md).
 
 ### DL-003 - Keep judgement calls in one configuration file
 
-**Decision.** Centralise adjustable research assumptions - dates, tickers,
-benchmarks, event windows, relevant programmes, keywords, and modelling
-parameters - in `config.py` rather than scattering them through implementation
-code.
+**Decision.** Centralise the changeable period, retained instruments, Yahoo
+symbols, benchmarks, and GDELT collection filters in `config/config.yaml`.
+Keep event-study and modelling constants in `config.py`.
 
-**Rationale.** This makes assumptions reviewable and easy to revise without
-changing pipeline logic. See [config.py](sanctions_forecasting/config.py).
+**Rationale.** This makes research choices reviewable and easy to revise without
+changing pipeline logic. See [config/config.yaml](config/config.yaml).
 
 ### DL-004 - Use a fixed asset universe with market-appropriate benchmarks
 
-**Decision.** Analyse seven defence instruments (`LMT`, `RTX`, `NOC`, `GD`,
-`ITA`, `RHM.DE`, `BA.L`) and five commodity futures (`BZ=F`, `CL=F`, `NG=F`,
-`TTF=F`, `ZW=F`). Use `SPY` by default for equity market models, `^STOXX50E`
-for `RHM.DE`, and `^FTSE` for `BA.L`; use a constant-mean model for commodity
-futures.
+**Decision.** Analyse the eight instruments retained in the yfinance notebook:
+defence instruments `LMT`, `RTX`, `NOC`, `RHM` (`RHM.DE` at Yahoo), and `ITA`;
+plus commodity futures `BRENT` (`BZ=F`), `TTF_GAS` (`TTF=F`), and `WHEAT`
+(`ZW=F`). Use `SPY` for US equities, `^STOXX50E` for `RHM`, and a
+constant-mean model for commodity futures.
 
 **Rationale.** Commodity futures do not have an obvious equity-market benchmark,
-while European and UK equities should be compared with their local markets. See
-[config.py](sanctions_forecasting/config.py) and
+while the German equity is compared with its regional market. See
+[config/config.yaml](config/config.yaml) and
 [event_study.py](sanctions_forecasting/src/event_study.py).
 
 ### DL-005 - Use cached adjusted-close prices and audit their quality
 
-**Decision.** Obtain adjusted-close prices through `yfinance`, reuse a local
-cache by default, and write a coverage/missingness/outlier audit for every run.
+**Decision.** Obtain adjusted-close prices through `yfinance`, store source
+prices in bronze, standardised prices/returns in silver, and a
+coverage/missingness/outlier audit in gold. A cache refresh also prunes retired
+instruments from the canonical price table.
 
 **Rationale.** Cached inputs make reruns stable even if the upstream provider
 changes historical data. A refresh is explicit, and the audit exposes suspect
@@ -114,14 +116,15 @@ clustered events. See [config.py](sanctions_forecasting/config.py) and
 ### DL-010 - Evaluate predictive value chronologically
 
 **Decision.** Build features from five return lags plus sanctions variables and,
-when supplied, daily sentiment. Forecast one- and five-day returns with a
+when supplied, daily GDELT news features. Forecast one- and five-day returns with a
 time-ordered 70/30 train/test split and an embargo equal to the forecast horizon.
 Compare each feature set with a price-only baseline.
 
 **Rationale.** Features at day *t* must use only information available by that
 day's close; a chronological split and embargo limit look-ahead leakage from
-overlapping targets. The sentiment model is intentionally optional until a
-valid `sentiment_daily.csv` is provided. See
+overlapping targets. GDELT's processing timestamps are converted to New York
+time; after-close and non-trading-day news are moved forward before modelling.
+See
 [features_models.py](sanctions_forecasting/src/features_models.py) and
 [config.py](sanctions_forecasting/config.py).
 
@@ -139,13 +142,8 @@ spot check. See [utils.py](sanctions_forecasting/src/utils.py),
 
 ## Constraints and decisions still to make
 
-- **Interpret the pilot cautiously.** March 2022 contains clustered events,
-  source timestamps are unavailable, and test samples below 30 rows are marked
-  as indicative by the pipeline.
-- **Choose and document the sentiment input.** The forecasting code supports a
-  close-of-day `sentiment_daily.csv`, but no such processed input is currently
-  present, so sentiment-based models are skipped.
-- **Confirm the canonical cache location.** Pipeline paths resolve under
-  `sanctions_forecasting/data`, while cached raw and processed CSVs also exist
-  at the repository root. Decide which location is authoritative before relying
-  on a fully offline end-to-end run.
+- **Interpret small samples cautiously.** Clustered events and test samples
+  below 30 rows remain indicative, even over the expanded study period.
+- **Preserve the GDELT query evidence.** The BigQuery export and its query
+  period should be kept in `data/bronze/news/gdelt/`; GDELT's processing time
+  is a conservative availability proxy, not an original-publication timestamp.

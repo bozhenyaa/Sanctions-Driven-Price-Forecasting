@@ -94,7 +94,7 @@ def build_eu_events(start, end, scrape: bool = False, refresh: bool = False) -> 
             log.warning("--scrape-eu given but config.COUNCIL_PAGES is empty; using the manual calendar only.")
         for i, url in enumerate(config.COUNCIL_PAGES):
             try:
-                html = fetch_cached(url, config.DATA_RAW / "eu" / f"council_page_{i}.html", refresh=refresh)
+                html = fetch_cached(url, config.BRONZE_WEB / "eu" / f"council_page_{i}.html", refresh=refresh)
                 frames.append(parse_press_links(html))
             except Exception as exc:  # a broken page should not stop the pipeline
                 log.warning("Could not read %s: %s", url, exc)

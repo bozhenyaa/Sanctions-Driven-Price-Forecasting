@@ -188,4 +188,4 @@ def align_events(events: pd.DataFrame, prices: pd.DataFrame, assets: list[str]) 
                 "asset": asset,
                 "event_day": align_to_trading_day(ev.date, idx, config.AFTER_CLOSE.get(ev.authority, False)),
             })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["event_id", "asset", "event_day"])

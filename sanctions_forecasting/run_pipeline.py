@@ -1,17 +1,19 @@
 #!/usr/bin/env python
-"""Run the sanctions pipeline end to end.
+"""Run the bronze -> silver -> gold sanctions/news forecasting pipeline.
 
-    python run_pipeline.py                      # pilot window from config.py (1-31 March 2022)
-    python run_pipeline.py --deep               # also read each OFAC action page (counts, programs, sectors)
-    python run_pipeline.py --skip-ofac          # EU manual calendar only (works offline once prices are cached)
-    python run_pipeline.py --use-saved-events   # reuse data/processed/sanctions_events.csv, no scraping
+    python run_pipeline.py
+    python run_pipeline.py --refresh-prices --refresh-news
+    python run_pipeline.py --news-input data/bronze/news/gdelt
+    python run_pipeline.py --deep --scrape-eu
+    python run_pipeline.py --skip-ofac --use-saved-events
 
-Outputs go to data/processed/ and outputs/ (CSV files you can open in Excel).
+The analysis dates and retained instruments come from ``../config/config.yaml``.
 """
 from __future__ import annotations
 
 import argparse
 import logging
+from pathlib import Path
 
 import pandas as pd
 
@@ -19,81 +21,123 @@ import config
 from src import event_study as es
 from src import events as ev
 from src import features_models as fm
+from src import news as gdelt_news
 from src import prices as px
 from src import utils
 
 
+def _prepare_news(inputs: list[Path], refresh: bool, log: logging.Logger) -> pd.DataFrame | None:
+    """Build silver/gold GDELT tables when needed, then return daily features."""
+    should_build = refresh or not config.GOLD_NEWS.exists()
+    if should_build:
+        files = gdelt_news.discover_gdelt_csvs(inputs)
+        if files:
+            close_hour = int(config.NEWS_MARKET_CLOSE.split(":", maxsplit=1)[0])
+            log.info("   cleaning %d GDELT export(s)", len(files))
+            articles, daily = gdelt_news.prepare_gdelt_news(
+                files,
+                sources=config.NEWS_SOURCES,
+                themes=config.NEWS_THEMES,
+                market_tz=config.NEWS_TIMEZONE,
+                close_hour=close_hour,
+                min_words=config.NEWS_MIN_WORD_COUNT,
+            )
+            gdelt_news.write_news_tables(articles, daily, config.SILVER_NEWS, config.GOLD_NEWS)
+            log.info("   wrote %d cleaned articles and %d daily news rows", len(articles), len(daily))
+        else:
+            log.info("   no GDELT CSV found in %s; news models will be skipped", ", ".join(map(str, inputs)))
+    return fm.load_news_features() if config.GOLD_NEWS.exists() else None
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--start", default=config.START)
-    ap.add_argument("--end", default=config.END)
-    ap.add_argument("--deep", action="store_true", help="download each OFAC action page")
-    ap.add_argument("--skip-ofac", action="store_true", help="do not scrape OFAC")
-    ap.add_argument("--scrape-eu", action="store_true", help="also scrape pages listed in config.COUNCIL_PAGES")
-    ap.add_argument("--use-saved-events", action="store_true", help="load events from the saved CSV")
-    ap.add_argument("--refresh-prices", action="store_true")
-    ap.add_argument("--refresh-web", action="store_true", help="ignore cached HTML and download again")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--start", default=config.START, help="analysis-window start; defaults to config/config.yaml")
+    parser.add_argument("--end", default=config.END, help="analysis-window end; defaults to config/config.yaml")
+    parser.add_argument("--deep", action="store_true", help="download each OFAC action page")
+    parser.add_argument("--skip-ofac", action="store_true", help="do not scrape OFAC")
+    parser.add_argument("--scrape-eu", action="store_true", help="also scrape pages in config.COUNCIL_PAGES")
+    parser.add_argument("--use-saved-events", action="store_true", help="reuse silver sanctions events")
+    parser.add_argument("--refresh-prices", action="store_true", help="download the requested price period again")
+    parser.add_argument("--refresh-news", action="store_true", help="rebuild silver/gold GDELT data from bronze CSVs")
+    parser.add_argument("--news-input", type=Path, nargs="+", metavar="CSV_OR_DIR",
+                        help="override bronze GDELT CSV location(s) for this run")
+    parser.add_argument("--refresh-web", action="store_true", help="ignore cached bronze HTML and download again")
+    args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     log = logging.getLogger("pipeline")
     utils.ensure_dirs()
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
+    if end < start:
+        raise SystemExit("--end must be on or after --start")
+    price_start = start - pd.Timedelta(days=config.PRICE_BUFFER_DAYS)
+    price_end = end + pd.Timedelta(days=config.FORWARD_BUFFER_DAYS)
 
-    # 1. Prices (with history before `start` for the estimation window and lags)
-    log.info("1/5 prices")
-    prices = px.load_prices(px.all_tickers(), start - pd.Timedelta(days=config.PRICE_BUFFER_DAYS),
-                            end + pd.Timedelta(days=config.FORWARD_BUFFER_DAYS), refresh=args.refresh_prices)
-    px.audit_prices(prices).to_csv(config.OUTPUTS / "price_audit.csv", index=False)
-    assets = [a for group in config.ASSETS.values() for a in group if a in prices.columns]
+    # 1. Bronze Yahoo adjusted closes, then validated silver prices/returns.
+    log.info("1/6 prices: %s through %s (with model buffers)", start.date(), end.date())
+    prices = px.load_prices(px.all_tickers(), price_start, price_end, refresh=args.refresh_prices)
+    px.write_silver_prices(prices)
+    config.GOLD_QUALITY.mkdir(parents=True, exist_ok=True)
+    px.audit_prices(prices).to_csv(config.GOLD_QUALITY / "price_audit.csv", index=False)
+    assets = [asset for group in config.ASSETS.values() for asset in group if asset in prices.columns]
 
-    # 2. Sanctions events
-    log.info("2/5 sanctions events")
-    saved = config.DATA_PROCESSED / "sanctions_events.csv"
+    # 2. Bronze BigQuery GDELT export -> silver articles -> gold daily features.
+    log.info("2/6 GDELT news")
+    news_inputs = args.news_input or [config.BRONZE_NEWS]
+    news_features = _prepare_news(news_inputs, args.refresh_news or bool(args.news_input), log)
+
+    # 3. Sanctions events: cached source HTML lives in bronze/web; standardised
+    # event tables live in silver/sanctions.
+    log.info("3/6 sanctions events")
+    saved = config.SILVER_SANCTIONS / "sanctions_events.csv"
     if args.use_saved_events and saved.exists():
         events = pd.read_csv(saved, parse_dates=["date"])
-        for col in ev.FLAG_COLUMNS + ["tightening", "easing"]:
-            events[col] = events[col].astype(bool)
+        for column in ev.FLAG_COLUMNS + ["tightening", "easing"]:
+            events[column] = events[column].astype(bool)
     else:
         events = ev.build_events(start, end, deep=args.deep, skip_ofac=args.skip_ofac,
                                  scrape_eu=args.scrape_eu, refresh=args.refresh_web)
+        saved.parent.mkdir(parents=True, exist_ok=True)
         events.to_csv(saved, index=False)
     relevant = ev.filter_relevant(events)
-    relevant.to_csv(config.DATA_PROCESSED / "sanctions_events_relevant.csv", index=False)
-    log.info("   %d events, %d relevant (%s)", len(events), len(relevant),
-             relevant["authority"].value_counts().to_dict())
+    relevant.to_csv(config.SILVER_SANCTIONS / "sanctions_events_relevant.csv", index=False)
+    counts = relevant["authority"].value_counts().to_dict() if not relevant.empty else {}
+    log.info("   %d events, %d relevant (%s)", len(events), len(relevant), counts)
 
-    # 3. Align events to each asset's trading days
-    log.info("3/5 align to trading days")
+    # 4. Asset-specific event dates are silver, since exchange calendars vary.
+    log.info("4/6 align events to trading days")
     aligned = ev.align_events(relevant, prices, assets)
-    aligned.to_csv(config.DATA_PROCESSED / "events_aligned.csv", index=False)
+    aligned.to_csv(config.SILVER_SANCTIONS / "events_aligned.csv", index=False)
 
-    # 4. Event study
-    log.info("4/5 event study")
+    # 5. Gold event-study tables.
+    log.info("5/6 event study")
+    config.GOLD_EVENT_STUDY.mkdir(parents=True, exist_ok=True)
     cars = es.attach_event_info(es.run_event_study(aligned, prices), relevant)
-    cars.to_csv(config.OUTPUTS / "event_study_cars.csv", index=False)
+    cars.to_csv(config.GOLD_EVENT_STUDY / "event_study_cars.csv", index=False)
     if not cars.empty:
-        es.summarize_cars(cars).to_csv(config.OUTPUTS / "event_study_summary.csv", index=False)
+        es.summarize_cars(cars).to_csv(config.GOLD_EVENT_STUDY / "event_study_summary.csv", index=False)
         es.summarize_cars(es.explode_sectors(cars), by=("asset", "sector", "direction", "window")) \
-            .to_csv(config.OUTPUTS / "event_study_by_sector.csv", index=False)
+            .to_csv(config.GOLD_EVENT_STUDY / "event_study_by_sector.csv", index=False)
 
-    # 5. Features and 'does it add value?' comparison
-    log.info("5/5 features and models")
-    sentiment = fm.load_sentiment()
-    panel = fm.build_panel(prices, aligned.merge(relevant, on="event_id"), sentiment, start, end)
-    panel.to_csv(config.DATA_PROCESSED / "panel.csv")
+    # 6. Gold modelling panel and ablation comparison.
+    log.info("6/6 features and models")
+    event_features = aligned.merge(relevant, on="event_id")
+    panel = fm.build_panel(prices, event_features, news_features, start, end)
+    config.GOLD_FEATURES.mkdir(parents=True, exist_ok=True)
+    config.GOLD_MODELS.mkdir(parents=True, exist_ok=True)
+    panel.to_csv(config.GOLD_FEATURES / "market_news_sanctions_panel.csv")
     results = fm.evaluate(panel)
-    results.to_csv(config.OUTPUTS / "ablation_results.csv", index=False)
+    results.to_csv(config.GOLD_MODELS / "ablation_results.csv", index=False)
 
     pd.set_option("display.width", 200, "display.max_columns", 20)
     print("\nEvents per direction:\n", relevant["direction"].value_counts().to_string())
     if not cars.empty:
         print("\nAverage CAR by asset and direction (reaction window [0,1]):")
-        s = es.summarize_cars(cars)
-        print(s[s["window"] == "[0,1]"].to_string(index=False))
-    print("\nModel comparison (lower RMSE / higher accuracy than price_only = news adds value):")
+        summary = es.summarize_cars(cars)
+        print(summary[summary["window"] == "[0,1]"].to_string(index=False))
+    print("\nModel comparison (lower RMSE / higher accuracy than price_only = extra features add value):")
     print(results.to_string(index=False) if not results.empty else "not enough data for a split")
-    print(f"\nFiles written to {config.OUTPUTS} and {config.DATA_PROCESSED}")
+    print(f"\nGold datasets written under {config.DATA_GOLD}")
 
 
 if __name__ == "__main__":
