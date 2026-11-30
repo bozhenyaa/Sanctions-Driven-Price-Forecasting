@@ -15,7 +15,6 @@ A Python-based project exploring the impact of financial news sentiment and econ
 | OFAC Recent Actions | Sanctions data | US sanction announcement dates | [Treasury](https://ofac.treasury.gov/recent-actions) | Reviewed |
 | EU Sanctions Map | Sanctions data | EU sanction announcements | [sanctionsmap.eu](https://www.sanctionsmap.eu/) | Reviewed |
 | yfinance | Price data | Defence stocks, ETFs, commodity futures | [GitHub](https://github.com/ranaroussi/yfinance) | Reviewed |
-| Loughran-McDonald | Lexicon | Baseline sentiment dictionary | [Dictionary](https://sraf.nd.edu/loughranmcdonald-master-dictionary/) | Reviewed |
 | FNSPID | Dataset and code | Reference news and price dataset, scraper | [Overview](https://github.com/Zdong104/FNSPID_Financial_News_Dataset) · [Paper](https://arxiv.org/abs/2402.06698) | Reviewed |
 | Global Sanctions Data Base | Dataset | Historical context on sanctions | [GSDB](https://globalsanctionsdatabase.com/) | Reviewed |
 
@@ -34,6 +33,10 @@ and model outputs in gold.
 The tracked `data/manual/Data_news.parquet` is an already-cleaned article-level
 GDELT input. The pipeline uses it automatically when no raw CSV export is
 available in `data/bronze/news/gdelt/`.
+
+GDELT `V2Tone` is the official news-sentiment feature set. The active
+walk-forward suite is B0 (naive), B1 (price only), M1 (price + GDELT), M2
+(price + sanctions), and M3 (price + GDELT + sanctions).
 
 The latest reproducible diagnostic run and its limitations are summarised in
 [`reports/RESULTS.md`](reports/RESULTS.md).

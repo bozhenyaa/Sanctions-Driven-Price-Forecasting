@@ -51,6 +51,8 @@ def _prepare_news(inputs: list[Path], refresh: bool, log: logging.Logger, start,
                 market_tz=config.NEWS_TIMEZONE,
                 close_hour=close_hour,
                 min_words=config.NEWS_MIN_WORD_COUNT,
+                coverage_gap_min_days=config.NEWS_COVERAGE_GAP_MIN_DAYS,
+                coverage_near_zero_max_articles=config.NEWS_COVERAGE_NEAR_ZERO_MAX_ARTICLES,
             )
             gdelt_news.write_news_tables(articles, daily, config.SILVER_NEWS, config.GOLD_NEWS)
             log.info("   wrote %d cleaned articles and %d daily news rows", len(articles), len(daily))
@@ -80,8 +82,9 @@ def _prepare_news(inputs: list[Path], refresh: bool, log: logging.Logger, start,
         )
     config.GOLD_QUALITY.mkdir(parents=True, exist_ok=True)
     audit.to_csv(config.GOLD_QUALITY / "news_coverage.csv", index=False)
-    log.info("   news coverage: %s through %s (%d days with articles)",
-             audit.loc[0, "first_news_date"], audit.loc[0, "last_news_date"], audit.loc[0, "days_with_news"])
+    log.info("   news coverage: %s through %s (%d days with articles; %d masked outage days)",
+             audit.loc[0, "first_news_date"], audit.loc[0, "last_news_date"], audit.loc[0, "days_with_news"],
+             audit.loc[0, "masked_coverage_days"])
     return news_features
 
 

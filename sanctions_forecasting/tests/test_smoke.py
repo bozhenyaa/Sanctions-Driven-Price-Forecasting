@@ -172,6 +172,38 @@ def test_news_panel_excludes_dates_before_the_news_corpus_begins():
     assert panel.index.min() >= pd.Timestamp("2022-03-15")
 
 
+def test_news_coverage_gap_remains_missing_after_trading_day_alignment():
+    prices = synthetic_prices()
+    empty_events = pd.DataFrame(columns=["event_id", "asset", "event_day", "tightening", "easing", "n_designated"])
+    dates = pd.date_range("2022-03-01", "2022-03-31", freq="D")
+    news = pd.DataFrame({
+        "date": dates,
+        "news_count": 10.0,
+        "news_source_count": 2.0,
+        "news_tone": -1.0,
+        "sentiment": -1.0,
+        "news_positive": 1.0,
+        "news_negative": 2.0,
+        "news_polarity": -1.0,
+        "news_activity_density": 1.0,
+        "news_self_group_density": 1.0,
+        "news_word_count": 100.0,
+        "news_english_share": 1.0,
+        "news_coverage_masked": False,
+    })
+    gap = news["date"].between(pd.Timestamp("2022-03-10"), pd.Timestamp("2022-03-15"))
+    news.loc[gap, [column for column in news if column.startswith("news_") and column != "news_coverage_masked"]] = np.nan
+    news.loc[gap, "sentiment"] = np.nan
+    news.loc[gap, "news_coverage_masked"] = True
+
+    panel = fm.build_panel(prices, empty_events, news, "2022-03-01", "2022-03-31")
+    lmt = panel.loc[panel["asset"] == "LMT"]
+
+    assert lmt.loc["2022-03-10":"2022-03-15", "news_coverage_masked"].all()
+    assert lmt.loc["2022-03-10":"2022-03-15", "news_tone"].isna().all()
+    assert pd.isna(lmt.loc["2022-03-16", "news_tone_roll3"])
+
+
 def test_event_coverage_audit_reports_missing_authority_metadata():
     events = pd.DataFrame({
         "authority": ["OFAC"],

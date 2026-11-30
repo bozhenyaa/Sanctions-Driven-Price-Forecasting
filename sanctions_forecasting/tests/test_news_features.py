@@ -2,6 +2,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -145,6 +146,33 @@ def test_prepared_parquet_schema_uses_the_same_close_rule_and_aggregation():
     daily = aggregate_daily_news(articles, themes=["SANCTIONS", "MILITARY", "ENV_OIL"])
     assert daily["news_count"].tolist() == [1, 1]
     assert daily["news_tone"].tolist() == [2.0, -1.0]
+
+
+def test_multi_day_near_empty_news_run_is_masked_not_zero_filled():
+    articles = pd.DataFrame({
+        "available_date": [pd.Timestamp("2025-06-14")] * 5 + [pd.Timestamp("2025-07-02")] * 5,
+        "source": ["reuters.com"] * 10,
+        "tone": [-2.0] * 5 + [-1.0] * 5,
+        "positive": [1.0] * 10,
+        "negative": [3.0] * 5 + [2.0] * 5,
+        "polarity": [-2.0] * 5 + [-1.0] * 5,
+        "activity_density": [1.0] * 10,
+        "self_group_density": [1.0] * 10,
+        "word_count": [200.0] * 10,
+        "original_english": [True] * 10,
+    })
+
+    daily = aggregate_daily_news(
+        articles, themes=[], coverage_gap_min_days=3, coverage_near_zero_max_articles=4
+    ).set_index("date")
+
+    gap = daily.loc["2025-06-15":"2025-07-01"]
+    assert gap["news_coverage_masked"].all()
+    assert gap["news_coverage_run_days"].eq(len(gap)).all()
+    assert gap["news_count"].isna().all()
+    assert gap["news_tone"].isna().all()
+    assert daily.loc[pd.Timestamp("2025-06-14"), "news_coverage_masked"] == False
+    assert daily.loc[pd.Timestamp("2025-07-02"), "news_count"] == 5
 
 
 def test_prepared_parquet_file_is_discovered_and_loaded_without_a_real_engine(tmp_path, monkeypatch):

@@ -55,6 +55,11 @@ news:
   timezone: "America/New_York"
   market_close: "16:00"
   min_word_count: 100
+  # A contiguous run at or below this count is an export/coverage failure,
+  # not a low-sentiment signal.  Its GDELT features are left missing and are
+  # excluded from news-model estimation and OOS scoring.
+  coverage_gap_min_days: 3
+  coverage_near_zero_max_articles: 4
   sources:
     - apnews.com
     - dw.com

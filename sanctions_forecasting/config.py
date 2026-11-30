@@ -111,6 +111,8 @@ NEWS = SETTINGS["news"]
 NEWS_TIMEZONE = str(NEWS.get("timezone", "America/New_York"))
 NEWS_MARKET_CLOSE = str(NEWS.get("market_close", "16:00"))
 NEWS_MIN_WORD_COUNT = int(NEWS.get("min_word_count", 100))
+NEWS_COVERAGE_GAP_MIN_DAYS = int(NEWS.get("coverage_gap_min_days", 3))
+NEWS_COVERAGE_NEAR_ZERO_MAX_ARTICLES = int(NEWS.get("coverage_near_zero_max_articles", 4))
 NEWS_SOURCES = [str(source).lower() for source in NEWS.get("sources", [])]
 NEWS_THEMES = [str(theme) for theme in NEWS.get("themes", [])]
 

@@ -23,8 +23,8 @@ import config
 
 log = logging.getLogger(__name__)
 
-# Retained for backwards-compatible model labels and externally supplied daily
-# sentiment files.  GDELT's ``news_tone`` is assigned to ``sent``.
+# ``sent`` remains a compatibility alias for GDELT V2Tone.  All active news
+# features originate in the GDELT daily table; no external lexicon is used.
 SENTIMENT_COLS = ["sent", "sent_roll3"]
 GDELT_BASE_COLS = [
     "news_count", "news_source_count", "news_tone", "news_positive", "news_negative",
@@ -33,6 +33,7 @@ GDELT_BASE_COLS = [
     "news_armedconflict_share", "news_env_oil_share", "news_env_naturalgas_share",
 ]
 NEWS_COLS = [*SENTIMENT_COLS, *GDELT_BASE_COLS, "news_count_roll3", "news_tone_roll3"]
+NEWS_COVERAGE_COLS = ["news_coverage_observed", "news_coverage_masked", "news_coverage_run_days"]
 SANCTION_COLS = ["ev_n", "ev_tight", "ev_ease", "ev_designated", "ev_tight_5d", "ev_days_since"]
 
 
@@ -112,7 +113,14 @@ def _aggregate_news_by_date(news: pd.DataFrame) -> pd.DataFrame:
             numeric.append(column)
     if not numeric:
         return pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
-    aggregations = {column: ("sum" if column.endswith("_count") else "mean") for column in numeric}
+    aggregations = {
+        column: (
+            "max" if column in {"news_coverage_masked", "news_coverage_run_days"}
+            else "sum" if column.endswith("_count")
+            else "mean"
+        )
+        for column in numeric
+    }
     return data.groupby("date", sort=True).agg(aggregations)
 
 
@@ -120,6 +128,8 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
                                  asset: str) -> pd.DataFrame:
     """Map available calendar dates to an asset's next actual trading session."""
     empty = pd.DataFrame(0.0, index=index, columns=GDELT_BASE_COLS)
+    for column in NEWS_COVERAGE_COLS:
+        empty[column] = False if column != "news_coverage_run_days" else 0
     if news is None or news.empty or index.empty:
         empty["sent"] = 0.0
         empty["sent_roll3"] = 0.0
@@ -146,20 +156,44 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
     daily.index = index[positions[usable]]
     # Weekend/holiday news and any same-session source rows now share one
     # trading date. Counts add up; all other GDELT metrics remain means.
-    aggregations = {column: ("sum" if column.endswith("_count") else "mean") for column in daily.columns}
+    aggregations = {
+        column: (
+            "max" if column in {"news_coverage_masked", "news_coverage_run_days"}
+            else "sum" if column.endswith("_count")
+            else "mean"
+        )
+        for column in daily.columns
+    }
     daily = daily.groupby(level=0, sort=True).agg(aggregations)
 
     aligned = empty.copy()
+    if "news_coverage_masked" in daily:
+        masked = daily["news_coverage_masked"].reindex(index).fillna(0).astype(float).gt(0)
+    else:
+        masked = pd.Series(False, index=index)
+    aligned["news_coverage_masked"] = masked
+    if "news_coverage_observed" in daily:
+        aligned["news_coverage_observed"] = daily["news_coverage_observed"].reindex(index).fillna(0).astype(float).gt(0)
+    if "news_coverage_run_days" in daily:
+        aligned["news_coverage_run_days"] = daily["news_coverage_run_days"].reindex(index).fillna(0)
     for column in GDELT_BASE_COLS:
         if column in daily:
-            aligned[column] = daily[column].reindex(index).fillna(0.0)
+            values = daily[column].reindex(index)
+            aligned[column] = values.where(masked, values.fillna(0.0))
     # Daily GDELT output calls the tone ``sentiment`` for compatibility.  A
     # user-created legacy daily file may instead call it ``sent``.
     sentiment_col = next((column for column in ("sent", "sentiment", "news_tone") if column in daily), None)
-    aligned["sent"] = daily[sentiment_col].reindex(index).fillna(0.0) if sentiment_col else 0.0
-    aligned["sent_roll3"] = aligned["sent"].rolling(3, min_periods=1).mean()
-    aligned["news_count_roll3"] = aligned["news_count"].rolling(3, min_periods=1).sum()
-    aligned["news_tone_roll3"] = aligned["news_tone"].rolling(3, min_periods=1).mean()
+    if sentiment_col:
+        sentiment = daily[sentiment_col].reindex(index)
+        aligned["sent"] = sentiment.where(masked, sentiment.fillna(0.0))
+    else:
+        aligned["sent"] = np.nan if masked.any() else 0.0
+    # Require a fully observed lookback: a rolling aggregate that spans a
+    # source outage must remain missing rather than compressing the outage to
+    # a zero-news observation.
+    aligned["sent_roll3"] = aligned["sent"].rolling(3, min_periods=3).mean()
+    aligned["news_count_roll3"] = aligned["news_count"].rolling(3, min_periods=3).sum()
+    aligned["news_tone_roll3"] = aligned["news_tone"].rolling(3, min_periods=3).mean()
     return aligned
 
 
@@ -202,7 +236,8 @@ def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.Dat
             frame = frame.join(_event_features(frame.index, events))
             if news is not None:
                 aligned_news = _align_news_to_trading_days(frame.index, news, asset)
-                frame = frame.join(aligned_news[NEWS_COLS if has_gdelt_features else SENTIMENT_COLS])
+                columns = [*NEWS_COLS, *NEWS_COVERAGE_COLS] if has_gdelt_features else SENTIMENT_COLS
+                frame = frame.join(aligned_news[columns])
             frame["asset"], frame["asset_type"] = asset, asset_type
             frames.append(frame.loc[panel_start:panel_end])
     if not frames:

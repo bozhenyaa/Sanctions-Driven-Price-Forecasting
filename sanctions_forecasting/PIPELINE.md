@@ -47,7 +47,7 @@ All pipeline data live at the repository root in `data/`.
 - Data are organised as bronze (source inputs), silver (cleaned tables), and gold (news features, model panels, audits, and results).
 - The GDELT transformations from the DM&ML notebook are now reproducible Python code: source/theme filtering, URL de-duplication, tone parsing, New York-time conversion, and a no-look-ahead market-close rule.
 - The pre-cleaned `Data_news.parquet` input is supported directly, using the same source, word-count, URL de-duplication, and market-close rules as a raw GDELT export.
-- Price, news, and sanctions coverage audits are written to `data/gold/quality/`; missing designation counts are no longer treated as zero.
+- Price, news, and sanctions coverage audits are written to `data/gold/quality/`; missing designation counts and sustained GDELT coverage gaps are no longer treated as zero.
 
 ## Next steps
 
@@ -55,7 +55,7 @@ All pipeline data live at the repository root in `data/`.
 
 2. **Inspect the combined feature panel.** Check `data/gold/quality/news_coverage.csv` and `data/gold/features/market_news_sanctions_panel.csv`. It combines return lags with GDELT tone, news volume/theme features, and aligned OFAC/EU sanctions variables. Check that after-close and weekend news are assigned to the next trading session.
 
-3. **Make the evidence more robust.** Compare the chronological ablations in `data/gold/models/ablation_results.csv`: `price_only`, `price+sanctions`, `price+sentiment`, `price+gdelt_news`, and their sanctions combinations. Add rolling-origin, asset-aware validation and uncertainty tests before claiming predictive improvement.
+3. **Make the evidence more robust.** Compare the chronological GDELT-V2Tone ablations in `data/gold/models/ablation_results.csv`: `price_only`, `price+sanctions`, `price+gdelt_news`, and `price+gdelt_news+sanctions`. Add rolling-origin, asset-aware validation and uncertainty tests before claiming predictive improvement.
 
 4. **Interpret and stress-test the findings.** Compare the model results with the CAR results in `data/gold/event_study/`. Then rerun sensitivity checks with alternative analysis windows, lag lengths, and `AFTER_CLOSE` settings. Record whether the sanctions-plus-news model improves consistently rather than only for one period or asset group.
 
@@ -166,9 +166,28 @@ Each export must contain the GDELT fields used by the notebook: `GKGRECORDID`, `
 2. Parse the GDELT `DATE` timestamp as UTC and convert it to New York time.
 3. De-duplicate articles by `DocumentIdentifier`, retain articles with at least 100 words, and apply the configured source whitelist and theme flags.
 4. Treat news after the configured New York market close as available on the next session; weekend/holiday material is rolled to the next asset trading day when building the feature panel.
-5. Write cleaned articles to silver and daily GDELT counts, theme coverage, and tone/sentiment features to gold.
+5. Write cleaned articles to silver and daily GDELT counts, theme coverage, and V2Tone features to gold.
 
 This replaces the old requirement to manually create `sentiment_daily.csv`. The daily `sentiment` compatibility column is derived from GDELT tone, so the forecasting models receive explicit GDELT features as well as the historical sentiment-compatible feature. The prepared Parquet does not retain the raw `V2Themes` string or the `POLITICAL_TURMOIL` flag; that theme is omitted from its output rather than imputed.
+
+The daily aggregation expands the observed date range to calendar days. A run
+of at least three days with at most four eligible articles is a source-coverage
+gap, not a zero-news signal. Those rows set `news_coverage_masked=true` and
+their V2Tone/count fields to `NaN`. The trading-day panel carries that mask
+forward, including the 2025-06-15 through 2025-07-01 gap. The thresholds are
+explicit in `config/config.yaml`.
+
+## Walk-forward evaluation
+
+`run_evaluation.py` evaluates B0 (naive), B1 (price only), M1 (price + GDELT
+V2Tone), M2 (price + sanctions), and M3 (price + GDELT V2Tone + sanctions).
+There is no external Loughran--McDonald input. All models use the same
+expanding-window folds and the same eligible rows. Any date with a lagged
+coverage mask is excluded rather than imputed as zero.
+
+```powershell
+python sanctions_forecasting/run_evaluation.py
+```
 
 ## Pipeline flow
 

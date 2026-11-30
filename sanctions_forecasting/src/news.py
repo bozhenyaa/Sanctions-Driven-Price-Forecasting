@@ -15,6 +15,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 
 
@@ -116,6 +117,7 @@ def _empty_daily(themes: Sequence[str]) -> pd.DataFrame:
         "date", "news_count", "news_source_count", "news_tone", "sentiment",
         "news_positive", "news_negative", "news_polarity", "news_activity_density",
         "news_self_group_density", "news_word_count", "news_english_share",
+        "news_coverage_observed", "news_coverage_masked", "news_coverage_run_days",
     ]
     for theme in themes:
         label = theme_flag_name(theme).removeprefix("is_")
@@ -269,7 +271,45 @@ def clean_prepared_gdelt_articles(
     return articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
 
 
-def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = None) -> pd.DataFrame:
+def _mark_coverage_gaps(daily: pd.DataFrame, *, gap_min_days: int,
+                        near_zero_max_articles: int) -> pd.DataFrame:
+    """Insert calendar days and mask sustained near-empty export periods.
+
+    A short empty day can be genuine low coverage.  A run of several dates at
+    or below the configured count is instead treated as a source outage.  Its
+    GDELT features remain ``NaN`` so downstream models cannot learn that an
+    export failure means neutral news.
+    """
+    if daily.empty:
+        return daily
+    if gap_min_days < 1 or near_zero_max_articles < 0:
+        raise ValueError("coverage gap days must be >= 1 and near-zero articles must be >= 0")
+    observed_dates = daily.index
+    calendar = pd.date_range(observed_dates.min(), observed_dates.max(), freq="D", name="date")
+    out = daily.reindex(calendar)
+    out["news_coverage_observed"] = out.index.isin(observed_dates)
+    low_coverage = out["news_count"].fillna(0).le(near_zero_max_articles)
+    run_group = low_coverage.ne(low_coverage.shift(fill_value=False)).cumsum()
+    run_days = low_coverage.groupby(run_group).transform("size").where(low_coverage, 0).astype(int)
+    masked = low_coverage & run_days.ge(gap_min_days)
+    out["news_coverage_masked"] = masked.astype(bool)
+    out["news_coverage_run_days"] = run_days.where(masked, 0).astype(int)
+
+    numeric_columns = out.select_dtypes(include=[np.number]).columns
+    # Isolated unavailable dates are retained as a legitimate zero-news day;
+    # only a configured sustained run becomes missing source coverage.
+    out.loc[~masked, numeric_columns] = out.loc[~masked, numeric_columns].fillna(0.0)
+    feature_columns = [
+        column for column in numeric_columns
+        if column not in {"news_coverage_run_days"}
+    ]
+    out.loc[masked, feature_columns] = np.nan
+    return out
+
+
+def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = None,
+                         *, coverage_gap_min_days: int = 3,
+                         coverage_near_zero_max_articles: int = 4) -> pd.DataFrame:
     """Aggregate article-level GDELT data into daily news features.
 
     The ``sentiment`` column is retained as an alias for ``news_tone`` so old
@@ -307,6 +347,11 @@ def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = 
             count = grouped[flag].sum().astype(int)
             daily[f"news_{label}_count"] = count
             daily[f"news_{label}_share"] = count / daily["news_count"]
+    daily = _mark_coverage_gaps(
+        daily,
+        gap_min_days=coverage_gap_min_days,
+        near_zero_max_articles=coverage_near_zero_max_articles,
+    )
     daily.index.name = "date"
     daily = daily.reset_index()
     base = _empty_daily([]).columns.tolist()
@@ -361,6 +406,7 @@ def prepare_gdelt_news(
     inputs: str | Path | Iterable[str | Path], *, sources: Sequence[str] | None = None,
     themes: Sequence[str] | None = None, market_tz: str = "America/New_York",
     close_hour: int = 16, min_words: int = 100, require_any_theme: bool = True,
+    coverage_gap_min_days: int = 3, coverage_near_zero_max_articles: int = 4,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Turn raw CSV or prepared Parquet GDELT files into canonical news tables."""
     selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
@@ -392,7 +438,12 @@ def prepare_gdelt_news(
         return _empty_articles(selected_themes), _empty_daily(selected_themes)
     articles = _deduplicate_articles(pd.concat(parts, ignore_index=True))
     articles = articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
-    return articles, aggregate_daily_news(articles, selected_themes)
+    return articles, aggregate_daily_news(
+        articles,
+        selected_themes,
+        coverage_gap_min_days=coverage_gap_min_days,
+        coverage_near_zero_max_articles=coverage_near_zero_max_articles,
+    )
 
 
 def audit_daily_news(daily: pd.DataFrame, start, end) -> pd.DataFrame:
@@ -413,9 +464,18 @@ def audit_daily_news(daily: pd.DataFrame, start, end) -> pd.DataFrame:
         "last_news_date": last.date() if pd.notna(last) else None,
         "days_before_first_news": max(0, int((first - start).days)) if pd.notna(first) else None,
         "days_after_last_news": max(0, int((end - last).days)) if pd.notna(last) else None,
-        "days_with_news": int(len(in_window)),
-        "articles": int(in_window["news_count"].sum()) if "news_count" in in_window else None,
-        "has_window_coverage": bool(not in_window.empty),
+        "days_with_news": int(in_window["news_count"].gt(0).sum()) if "news_count" in in_window else 0,
+        "articles": int(in_window["news_count"].sum(skipna=True)) if "news_count" in in_window else None,
+        "masked_coverage_days": int(in_window.get("news_coverage_masked", pd.Series(False, index=in_window.index)).sum()),
+        "masked_coverage_runs": int(
+            in_window.get("news_coverage_masked", pd.Series(False, index=in_window.index))
+            .astype(bool).ne(
+                in_window.get("news_coverage_masked", pd.Series(False, index=in_window.index)).astype(bool).shift()
+            ).cumsum().where(
+                in_window.get("news_coverage_masked", pd.Series(False, index=in_window.index)).astype(bool)
+            ).nunique()
+        ),
+        "has_window_coverage": bool(in_window["news_count"].notna().any()) if "news_count" in in_window else False,
     }])
 
 
