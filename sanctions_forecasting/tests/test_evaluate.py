@@ -35,11 +35,18 @@ def synthetic_panel(n=260, signal=True, seed=7):
     data["news_tone"] = news
     data["news_count"] = rng.poisson(10, size=n)
     data["sent"] = news
-    data["ev_n"] = 0.0
-    data["ev_tight"] = 0.0
-    data["ev_ease"] = 0.0
-    data["ev_tight_5d"] = 0.0
-    data["ev_days_since"] = 30.0
+    # Active M1 consumes the sector-filtered stream, while global GDELT tone
+    # remains available only as a raw pipeline diagnostic.
+    data["news_sector_tone"] = news
+    data["news_sector_count"] = rng.poisson(10, size=n)
+    data["news_sector_share"] = 0.5
+    for column in (
+        "ev_targeted_n", "ev_tightening", "ev_easing", "ev_targeted_3d", "ev_targeted_5d",
+        "ev_tightening_3d", "ev_tightening_5d", "ev_tightening_3d_decay", "ev_tightening_5d_decay",
+        "ev_easing_3d", "ev_easing_5d", "ev_easing_3d_decay", "ev_easing_5d_decay",
+    ):
+        data[column] = 0.0
+    data["ev_days_since_tightening"] = 30.0
     return data
 
 
@@ -134,7 +141,10 @@ def test_lagged_news_coverage_gap_is_excluded_instead_of_zero_imputed():
     panel = synthetic_panel(signal=True)
     panel["news_coverage_masked"] = False
     panel.loc[panel.index[110:116], "news_coverage_masked"] = True
-    panel.loc[panel.index[110:116], ["news_tone", "news_count", "sent"]] = np.nan
+    panel.loc[panel.index[110:116], [
+        "news_tone", "news_count", "sent", "news_sector_tone",
+        "news_sector_count", "news_sector_share",
+    ]] = np.nan
 
     prepared = ev.prepare_evaluation_panel(panel)
     masked_prediction_dates = set(prepared.loc[prepared["lag_news_coverage_masked"], "date"])
@@ -146,6 +156,34 @@ def test_lagged_news_coverage_gap_is_excluded_instead_of_zero_imputed():
         include_final=False, bootstrap_reps=20, random_state=31,
     )
     assert not set(result.predictions["date"]).intersection(masked_prediction_dates)
+
+
+def test_regime_metrics_use_included_release_weeks_without_expanding_m2_features():
+    panel = synthetic_panel(signal=True)
+    panel["ev_sanctions_event_5d"] = 0.0
+    panel.loc[panel.index[140:145], "ev_sanctions_event_5d"] = 1.0
+    result = ev.run_walk_forward(
+        panel, initial_train=80, test_step=20, embargo=5, final_holdout=20,
+        include_final=False, bootstrap_reps=20, random_state=39,
+    )
+
+    assert {"sanctions_event_week", "non_event_week"} <= set(result.regime_metrics["regime"])
+    m2 = ev.model_specs(ev.prepare_evaluation_panel(panel))["M2"]
+    assert "lag_ev_sanctions_event_5d" not in m2.features
+
+
+def test_fold_local_news_surprises_do_not_change_when_future_news_changes():
+    prepared = ev.prepare_evaluation_panel(synthetic_panel(signal=True))
+    base = ev._add_fold_news_surprises(prepared)
+    changed = prepared.copy()
+    changed.loc[changed.index[40]:, "lag_news_sector_tone"] += 100.0
+    changed = ev._add_fold_news_surprises(changed)
+
+    columns = [
+        "lag_news_sector_tone_surprise_5", "lag_news_sector_tone_surprise_10",
+        "lag_news_sector_intensity_5", "lag_news_sector_intensity_10",
+    ]
+    pd.testing.assert_frame_equal(base.loc[:39, columns], changed.loc[:39, columns])
 
 
 def test_event_study_uses_included_events_and_splits_direction():

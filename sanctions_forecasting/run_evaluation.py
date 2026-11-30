@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     output.mkdir(parents=True, exist_ok=True)
     result.metrics.to_csv(output / "metrics.csv", index=False)
     result.leakage.to_csv(output / "leakage_checks.csv", index=False)
+    result.regime_metrics.to_csv(output / "regime_metrics.csv", index=False)
     significance = evaluate.significance_tests(
         result.predictions,
         bootstrap_reps=args.bootstrap_reps,
@@ -93,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     log.info("Wrote %s", output / "significance.csv")
     log.info("Wrote %s", output / "event_study.csv")
     log.info("Wrote %s", output / "leakage_checks.csv")
+    log.info("Wrote %s", output / "regime_metrics.csv")
     for plot in plots:
         log.info("Wrote %s", plot)
     return 0

@@ -42,6 +42,20 @@ DEFAULT_THEMES = (
     "POLITICAL_TURMOIL",
 )
 
+# Topic aggregates are built from the boolean theme flags retained in the
+# project Parquet.  The source has no agriculture/food flag, so no synthetic
+# agriculture topic is created for WHEAT.
+TOPIC_THEME_GROUPS = {
+    "defence": ("is_military", "is_tax_weapons_gun", "is_tax_weapons_bomb"),
+    "conflict": ("is_armedconflict", "is_military"),
+    "energy": (
+        "is_env_oil", "is_env_naturalgas", "is_econ_oilprice",
+        "is_wb_539_oil_and_gas_policy_strategy_and_institutions",
+        "is_wb_549_oil_and_gas_systems",
+    ),
+    "sanctions": ("is_sanctions",),
+}
+
 RAW_GDELT_COLUMNS = {"DATE", "V2Tone", "V2Themes", "SourceCommonName", "DocumentIdentifier"}
 PREPARED_GDELT_COLUMNS = {
     "GKGRECORDID", "SourceCommonName", "DocumentIdentifier", "ts_utc", "ts_ny",
@@ -95,19 +109,36 @@ def _deduplicate_articles(articles: pd.DataFrame) -> pd.DataFrame:
     return articles.assign(_dedupe_key=key).drop_duplicates("_dedupe_key", keep="first").drop(columns="_dedupe_key")
 
 
-def _assign_available_date(articles: pd.DataFrame, close_hour: int) -> pd.DataFrame:
-    """Apply the no-look-ahead market-close rule to canonical article rows."""
-    local_naive = articles["ts_ny"].dt.tz_localize(None)
+def _available_date_for_exchange(timestamps: pd.Series, timezone: str, close_hour: int,
+                                 close_minute: int = 0) -> pd.Series:
+    """Return the next available calendar date at one exchange's local close."""
+    if not 0 <= int(close_hour) <= 23 or not 0 <= int(close_minute) <= 59:
+        raise ValueError("market close hour/minute are out of range")
+    local = pd.to_datetime(timestamps, utc=True, errors="coerce").dt.tz_convert(timezone)
+    local_naive = local.dt.tz_localize(None)
+    available = local_naive.dt.normalize()
+    minutes = local_naive.dt.hour * 60 + local_naive.dt.minute
+    close_minutes = int(close_hour) * 60 + int(close_minute)
+    return available.where(minutes.lt(close_minutes), available + pd.Timedelta(days=1))
+
+
+def _assign_available_date(articles: pd.DataFrame, close_hour: int,
+                           europe_tz: str = "Europe/Berlin", europe_close_hour: int = 17,
+                           europe_close_minute: int = 30) -> pd.DataFrame:
+    """Add US and XETRA no-look-ahead availability dates to canonical rows."""
     articles = articles.copy()
-    articles["available_date"] = local_naive.dt.normalize()
-    # At the close is treated as unavailable for that closing-price feature.
-    articles.loc[local_naive.dt.hour.ge(int(close_hour)), "available_date"] += pd.Timedelta(days=1)
+    articles["available_date"] = _available_date_for_exchange(
+        articles["ts_utc"], "America/New_York", close_hour
+    )
+    articles["available_date_europe"] = _available_date_for_exchange(
+        articles["ts_utc"], europe_tz, europe_close_hour, europe_close_minute
+    )
     return articles
 
 
 def _empty_articles(themes: Sequence[str]) -> pd.DataFrame:
     return pd.DataFrame(columns=[
-        "article_id", "source", "url", "themes", "ts_utc", "ts_ny", "available_date",
+        "article_id", "source", "url", "themes", "ts_utc", "ts_ny", "available_date", "available_date_europe",
         *TONE_COLUMNS, "original_english", *(theme_flag_name(t) for t in themes),
     ])
 
@@ -122,6 +153,8 @@ def _empty_daily(themes: Sequence[str]) -> pd.DataFrame:
     for theme in themes:
         label = theme_flag_name(theme).removeprefix("is_")
         columns += [f"news_{label}_count", f"news_{label}_share"]
+    for topic in TOPIC_THEME_GROUPS:
+        columns += [f"news_{topic}_count", f"news_{topic}_tone"]
     return pd.DataFrame(columns=columns)
 
 
@@ -133,6 +166,9 @@ def clean_gdelt_articles(
     close_hour: int = 16,
     min_words: int = 100,
     require_any_theme: bool = True,
+    europe_tz: str = "Europe/Berlin",
+    europe_close_hour: int = 17,
+    europe_close_minute: int = 30,
 ) -> pd.DataFrame:
     """Create a clean article-level table from a GDELT BigQuery CSV export.
 
@@ -187,7 +223,9 @@ def clean_gdelt_articles(
     articles = articles.loc[valid].copy()
 
     articles = _deduplicate_articles(articles)
-    articles = _assign_available_date(articles, close_hour)
+    articles = _assign_available_date(
+        articles, close_hour, europe_tz, europe_close_hour, europe_close_minute
+    )
     return articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
 
 
@@ -199,6 +237,9 @@ def clean_prepared_gdelt_articles(
     close_hour: int = 16,
     min_words: int = 100,
     require_any_theme: bool = True,
+    europe_tz: str = "Europe/Berlin",
+    europe_close_hour: int = 17,
+    europe_close_minute: int = 30,
 ) -> pd.DataFrame:
     """Adapt the project's pre-cleaned GDELT Parquet table to canonical articles.
 
@@ -267,7 +308,9 @@ def clean_prepared_gdelt_articles(
         valid &= articles[available_flags].any(axis=1)
     articles = articles.loc[valid].copy()
     articles = _deduplicate_articles(articles)
-    articles = _assign_available_date(articles, close_hour)
+    articles = _assign_available_date(
+        articles, close_hour, europe_tz, europe_close_hour, europe_close_minute
+    )
     return articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
 
 
@@ -307,29 +350,15 @@ def _mark_coverage_gaps(daily: pd.DataFrame, *, gap_min_days: int,
     return out
 
 
-def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = None,
-                         *, coverage_gap_min_days: int = 3,
-                         coverage_near_zero_max_articles: int = 4) -> pd.DataFrame:
-    """Aggregate article-level GDELT data into daily news features.
-
-    The ``sentiment`` column is retained as an alias for ``news_tone`` so old
-    model configurations remain usable.  Counts and shares are both emitted to
-    make coverage changes over time observable to the model.
-    """
-    selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
-    if articles.empty:
-        return _empty_daily(selected_themes)
-    required = {"available_date", "source", "tone", "positive", "negative", "polarity",
-                "activity_density", "self_group_density", "word_count", "original_english"}
-    missing = sorted(required - set(articles.columns))
-    if missing:
-        raise ValueError(f"Clean news table is missing required columns: {', '.join(missing)}")
-
+def _aggregate_daily_for_date(articles: pd.DataFrame, date_column: str, themes: Sequence[str],
+                              *, coverage_gap_min_days: int,
+                              coverage_near_zero_max_articles: int) -> pd.DataFrame:
+    """Aggregate one exchange-specific availability-date series."""
     data = articles.copy()
-    data["available_date"] = pd.to_datetime(data["available_date"], errors="coerce").dt.normalize()
+    data["available_date"] = pd.to_datetime(data[date_column], errors="coerce").dt.normalize()
     data = data.loc[data["available_date"].notna()].copy()
     if data.empty:
-        return _empty_daily(selected_themes)
+        return _empty_daily(themes)
     grouped = data.groupby("available_date", sort=True)
     daily = grouped.agg(
         news_count=("source", "size"), news_source_count=("source", "nunique"),
@@ -340,13 +369,26 @@ def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = 
         news_word_count=("word_count", "mean"), news_english_share=("original_english", "mean"),
     )
     daily["sentiment"] = daily["news_tone"]
-    for theme in selected_themes:
+    for theme in themes:
         flag = theme_flag_name(theme)
         if flag in data:
             label = flag.removeprefix("is_")
             count = grouped[flag].sum().astype(int)
             daily[f"news_{label}_count"] = count
             daily[f"news_{label}_share"] = count / daily["news_count"]
+    for topic, flags in TOPIC_THEME_GROUPS.items():
+        available_flags = [flag for flag in flags if flag in data]
+        if not available_flags:
+            daily[f"news_{topic}_count"] = 0
+            daily[f"news_{topic}_tone"] = 0.0
+            continue
+        topic_mask = data[available_flags].any(axis=1)
+        topic_count = topic_mask.groupby(data["available_date"]).sum().reindex(daily.index, fill_value=0)
+        topic_tone = data.loc[topic_mask].groupby("available_date")["tone"].mean().reindex(daily.index)
+        daily[f"news_{topic}_count"] = topic_count.astype(int)
+        # Absence of a topic is a genuine zero-volume topic day.  It remains
+        # distinct from a source outage, which is masked below as NaN.
+        daily[f"news_{topic}_tone"] = topic_tone.fillna(0.0)
     daily = _mark_coverage_gaps(
         daily,
         gap_min_days=coverage_gap_min_days,
@@ -356,6 +398,38 @@ def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = 
     daily = daily.reset_index()
     base = _empty_daily([]).columns.tolist()
     return daily.reindex(columns=[*base, *(column for column in daily.columns if column not in base)])
+
+
+def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = None,
+                         *, coverage_gap_min_days: int = 3,
+                         coverage_near_zero_max_articles: int = 4) -> pd.DataFrame:
+    """Aggregate GDELT for US and XETRA availability calendars.
+
+    Unprefixed columns use the US close.  ``eu_`` columns use the Berlin
+    17:30 close and are selected only for RHM during asset-panel construction.
+    """
+    selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
+    if articles.empty:
+        return _empty_daily(selected_themes)
+    required = {"available_date", "source", "tone", "positive", "negative", "polarity",
+                "activity_density", "self_group_density", "word_count", "original_english"}
+    missing = sorted(required - set(articles.columns))
+    if missing:
+        raise ValueError(f"Clean news table is missing required columns: {', '.join(missing)}")
+    us = _aggregate_daily_for_date(
+        articles, "available_date", selected_themes,
+        coverage_gap_min_days=coverage_gap_min_days,
+        coverage_near_zero_max_articles=coverage_near_zero_max_articles,
+    )
+    if "available_date_europe" not in articles:
+        return us
+    europe = _aggregate_daily_for_date(
+        articles, "available_date_europe", selected_themes,
+        coverage_gap_min_days=coverage_gap_min_days,
+        coverage_near_zero_max_articles=coverage_near_zero_max_articles,
+    )
+    europe = europe.rename(columns={column: f"eu_{column}" for column in europe.columns if column != "date"})
+    return us.merge(europe, on="date", how="outer").sort_values("date").reset_index(drop=True)
 
 
 def discover_news_files(inputs: str | Path | Iterable[str | Path]) -> list[Path]:
@@ -407,6 +481,8 @@ def prepare_gdelt_news(
     themes: Sequence[str] | None = None, market_tz: str = "America/New_York",
     close_hour: int = 16, min_words: int = 100, require_any_theme: bool = True,
     coverage_gap_min_days: int = 3, coverage_near_zero_max_articles: int = 4,
+    europe_tz: str = "Europe/Berlin", europe_close_hour: int = 17,
+    europe_close_minute: int = 30,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Turn raw CSV or prepared Parquet GDELT files into canonical news tables."""
     selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
@@ -422,11 +498,13 @@ def prepare_gdelt_news(
             continue
         if RAW_GDELT_COLUMNS.issubset(raw.columns):
             parts.append(clean_gdelt_articles(
-                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme
+                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme,
+                europe_tz, europe_close_hour, europe_close_minute,
             ))
         elif PREPARED_GDELT_COLUMNS.issubset(raw.columns):
             parts.append(clean_prepared_gdelt_articles(
-                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme
+                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme,
+                europe_tz, europe_close_hour, europe_close_minute,
             ))
         else:
             raise ValueError(

@@ -110,6 +110,9 @@ def test_clean_gdelt_articles_applies_notebook_filters_and_close_cutoff():
     # trading session, preventing look-ahead in a close-to-close forecast.
     assert articles.loc[0, "available_date"] == pd.Timestamp("2022-03-01")
     assert articles.loc[1, "available_date"] == pd.Timestamp("2022-03-02")
+    # 19:00 UTC is 20:00 in Berlin, after XETRA's 17:30 close.  The same
+    # article is therefore unavailable to RHM until the next XETRA session.
+    assert articles.loc[0, "available_date_europe"] == pd.Timestamp("2022-03-02")
     assert str(articles.loc[0, "ts_ny"].tz) == "America/New_York"
 
 

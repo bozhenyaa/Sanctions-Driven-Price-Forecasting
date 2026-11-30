@@ -54,6 +54,10 @@ benchmarks:
 news:
   timezone: "America/New_York"
   market_close: "16:00"
+  # RHM trades on XETRA. Its GDELT availability date uses the local exchange
+  # close rather than the default US close used by the other instruments.
+  europe_timezone: "Europe/Berlin"
+  europe_market_close: "17:30"
   min_word_count: 100
   # A contiguous run at or below this count is an export/coverage failure,
   # not a low-sentiment signal.  Its GDELT features are left missing and are
@@ -87,3 +91,28 @@ news:
     - TAX_WEAPONS_BOMB
     - WB_549_OIL_AND_GAS_SYSTEMS
     - POLITICAL_TURMOIL
+  # The retained GKG schema has no agriculture/food theme. WHEAT therefore
+  # uses conflict and sanctions topic aggregates rather than a fabricated
+  # agriculture score.
+  asset_topics:
+    LMT: [defence, conflict, sanctions]
+    NOC: [defence, conflict, sanctions]
+    RTX: [defence, conflict, sanctions]
+    RHM: [defence, conflict, sanctions]
+    ITA: [defence, conflict, sanctions]
+    BRENT: [energy, sanctions]
+    WHEAT: [conflict, sanctions]
+
+sanctions:
+  # Event sector tags come from the reviewed sanctions calendar. Untagged
+  # events are deliberately not injected into an asset-specific model.
+  asset_sectors:
+    # Synonyms make imported/reviewed tags portable while retaining the
+    # project's canonical ``defence`` label.
+    LMT: [defence, defense, aerospace, military]
+    NOC: [defence, defense, aerospace, military]
+    RTX: [defence, defense, aerospace, military]
+    RHM: [defence, defense, aerospace, military]
+    ITA: [defence, defense, aerospace, military]
+    BRENT: [energy]
+    WHEAT: [grain, agriculture, food]

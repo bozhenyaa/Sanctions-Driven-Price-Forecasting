@@ -43,6 +43,7 @@ def _prepare_news(inputs: list[Path], refresh: bool, log: logging.Logger, start,
         files = gdelt_news.discover_news_files(inputs) if inputs else []
         if files:
             close_hour = int(config.NEWS_MARKET_CLOSE.split(":", maxsplit=1)[0])
+            europe_close_hour, europe_close_minute = map(int, config.NEWS_EUROPE_MARKET_CLOSE.split(":", maxsplit=1))
             log.info("   cleaning %d GDELT news input(s)", len(files))
             articles, daily = gdelt_news.prepare_gdelt_news(
                 files,
@@ -53,6 +54,9 @@ def _prepare_news(inputs: list[Path], refresh: bool, log: logging.Logger, start,
                 min_words=config.NEWS_MIN_WORD_COUNT,
                 coverage_gap_min_days=config.NEWS_COVERAGE_GAP_MIN_DAYS,
                 coverage_near_zero_max_articles=config.NEWS_COVERAGE_NEAR_ZERO_MAX_ARTICLES,
+                europe_tz=config.NEWS_EUROPE_TIMEZONE,
+                europe_close_hour=europe_close_hour,
+                europe_close_minute=europe_close_minute,
             )
             gdelt_news.write_news_tables(articles, daily, config.SILVER_NEWS, config.GOLD_NEWS)
             log.info("   wrote %d cleaned articles and %d daily news rows", len(articles), len(daily))

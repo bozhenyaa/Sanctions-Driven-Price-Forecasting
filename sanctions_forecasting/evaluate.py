@@ -16,8 +16,9 @@ from typing import Callable, Iterable
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import LogisticRegression, Ridge, RidgeCV
 from sklearn.metrics import balanced_accuracy_score, matthews_corrcoef, roc_auc_score
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -36,6 +37,20 @@ MODEL_LABELS = {
 }
 PRICE_LAG = re.compile(r"ret_lag\d+$")
 NEWS_COVERAGE_COLUMNS = {"news_coverage_observed", "news_coverage_masked", "news_coverage_run_days"}
+GDELT_RAW_FEATURES = ("lag_news_sector_tone", "lag_news_sector_count", "lag_news_sector_share")
+GDELT_DYNAMIC_FEATURES = (
+    "lag_news_sector_tone_surprise_5", "lag_news_sector_tone_surprise_10",
+    "lag_news_sector_intensity_5", "lag_news_sector_intensity_10",
+)
+GDELT_MODEL_FEATURES = (*GDELT_RAW_FEATURES, *GDELT_DYNAMIC_FEATURES)
+SANCTION_MODEL_FEATURES = (
+    "lag_ev_targeted_n", "lag_ev_tightening", "lag_ev_easing",
+    "lag_ev_targeted_3d", "lag_ev_targeted_5d",
+    "lag_ev_tightening_3d", "lag_ev_tightening_5d", "lag_ev_tightening_3d_decay", "lag_ev_tightening_5d_decay",
+    "lag_ev_easing_3d", "lag_ev_easing_5d", "lag_ev_easing_3d_decay", "lag_ev_easing_5d_decay",
+    "lag_ev_days_since_tightening",
+)
+RIDGE_ALPHAS = np.logspace(-2, 5, 12)
 
 
 @dataclass(frozen=True)
@@ -65,6 +80,7 @@ class EvaluationResult:
     metrics: pd.DataFrame
     predictions: pd.DataFrame
     leakage: pd.DataFrame
+    regime_metrics: pd.DataFrame
     splits: list[Fold]
 
 
@@ -126,14 +142,20 @@ def prepare_evaluation_panel(panel: pd.DataFrame, max_lags: int | None = None) -
         )
     else:
         data["lag_news_coverage_masked"] = False
+    lagged_columns: dict[str, pd.Series] = {}
     for column in dict.fromkeys(news_raw):
         data[column] = pd.to_numeric(data[column], errors="coerce")
         # A source-coverage gap is intentionally retained as NaN after
         # lagging.  It is removed before fitting rather than imputed as zero.
-        data[f"lag_{column}"] = data.groupby("asset", sort=False)[column].shift(1)
+        lagged_columns[f"lag_{column}"] = data.groupby("asset", sort=False)[column].shift(1)
     for column in dict.fromkeys(sanction_raw):
         data[column] = pd.to_numeric(data[column], errors="coerce")
-        data[f"lag_{column}"] = data.groupby("asset", sort=False)[column].shift(1).fillna(0.0)
+        lagged_columns[f"lag_{column}"] = data.groupby("asset", sort=False)[column].shift(1).fillna(0.0)
+    if lagged_columns:
+        # Add the derived block in one operation: the daily panel contains
+        # many GDELT diagnostics, and repeated insertion leaves pandas with a
+        # fragmented frame (a performance warning, not a modelling change).
+        data = pd.concat([data, pd.DataFrame(lagged_columns, index=data.index)], axis=1)
     for target in ("fwd1", "fwd5"):
         if target in data:
             data[target] = pd.to_numeric(data[target], errors="coerce")
@@ -161,12 +183,9 @@ def model_specs(panel: pd.DataFrame) -> dict[str, ModelSpec]:
         (column for column in panel.columns if PRICE_LAG.fullmatch(str(column))),
         key=lambda column: int(str(column).removeprefix("ret_lag")),
     ))
-    gdelt = tuple(sorted(
-        column for column in panel.columns
-        if str(column).startswith("lag_news_") or str(column) in {"lag_sent", "lag_sent_roll3"}
-        if str(column) != "lag_news_coverage_masked"
-    ))
-    sanctions = tuple(sorted(column for column in panel.columns if str(column).startswith("lag_ev_")))
+    gdelt_available = all(column in panel.columns for column in GDELT_RAW_FEATURES)
+    gdelt = GDELT_MODEL_FEATURES if gdelt_available else ()
+    sanctions = tuple(column for column in SANCTION_MODEL_FEATURES if column in panel.columns)
 
     def spec(name: str, features: tuple[str, ...], required: tuple[tuple[str, tuple[str, ...]], ...]) -> ModelSpec:
         missing = [label for label, columns in required if not columns]
@@ -247,7 +266,16 @@ def _fit_predictions(train: pd.DataFrame, test: pd.DataFrame, target: str, spec:
             x_train[:, column] = rng.permutation(x_train[:, column])
             x_test[:, column] = rng.permutation(x_test[:, column])
 
-    regressor = make_pipeline(StandardScaler(), Ridge(alpha=1.0))
+    # Alpha is selected only inside the outer expanding training window, using
+    # chronological inner folds. This gives weak/high-dimensional news inputs
+    # a strong shrinkage path without exposing any outer-test returns.
+    inner_splits = min(4, max(2, len(train) // 80))
+    if len(train) >= 40 and inner_splits >= 2:
+        regressor = make_pipeline(
+            StandardScaler(), RidgeCV(alphas=RIDGE_ALPHAS, cv=TimeSeriesSplit(n_splits=inner_splits))
+        )
+    else:
+        regressor = make_pipeline(StandardScaler(), Ridge(alpha=float(RIDGE_ALPHAS[-1])))
     regressor.fit(x_train, y_regression)
     return_prediction = regressor.predict(x_test)
     if np.unique(y_classification).size < 2:
@@ -261,6 +289,34 @@ def _fit_predictions(train: pd.DataFrame, test: pd.DataFrame, target: str, spec:
     return return_prediction, probability, direction
 
 
+def _add_fold_news_surprises(frame: pd.DataFrame) -> pd.DataFrame:
+    """Build causal sector-tone surprises from data available at each forecast origin.
+
+    The caller invokes this separately for each outer fold and only passes rows
+    through that fold's last test date.  ``lag_news_sector_tone`` already
+    represents the prior trading day's available news; the additional shift in
+    the baseline therefore uses only earlier source observations.
+    """
+    out = frame.sort_values("date").copy()
+    tone_name, count_name = "lag_news_sector_tone", "lag_news_sector_count"
+    if tone_name not in out or count_name not in out:
+        return out
+    tone = pd.to_numeric(out[tone_name], errors="coerce")
+    count = pd.to_numeric(out[count_name], errors="coerce")
+    for window in (5, 10):
+        baseline = tone.shift(1).rolling(window, min_periods=window).mean()
+        surprise = tone - baseline
+        out[f"lag_news_sector_tone_surprise_{window}"] = surprise
+        out[f"lag_news_sector_intensity_{window}"] = surprise * np.log1p(count)
+    return out
+
+
+def _static_input_features(features: Iterable[str]) -> set[str]:
+    """Return saved-panel columns required before fold-local news engineering."""
+    dynamic = set(GDELT_DYNAMIC_FEATURES)
+    return {feature for feature in features if feature not in dynamic}
+
+
 def _prediction_rows(data: pd.DataFrame, folds: list[Fold], specs: dict[str, ModelSpec],
                      horizons: Iterable[int], random_state: int, shuffle_labels: bool = False,
                      shuffle_features: bool = False, models: Iterable[str] | None = None) -> pd.DataFrame:
@@ -269,6 +325,7 @@ def _prediction_rows(data: pd.DataFrame, folds: list[Fold], specs: dict[str, Mod
     requested = tuple(models or MODEL_ORDER)
     available = [item for name, item in specs.items() if name in requested and item.available]
     all_features = sorted({feature for item in available for feature in item.features})
+    static_features = sorted(_static_input_features(all_features))
     rows: list[dict] = []
     for asset, asset_data in data.groupby("asset", sort=True):
         asset_data = asset_data.sort_values("date").copy()
@@ -276,13 +333,18 @@ def _prediction_rows(data: pd.DataFrame, folds: list[Fold], specs: dict[str, Mod
             target = f"fwd{horizon}"
             if target not in asset_data:
                 continue
-            # Keep a common sample for every active ablation.  This preserves
-            # paired comparisons while ensuring a lagged GDELT source outage
-            # is not converted into a neutral-news feature for M1/M3.
-            coverage_gap = asset_data["lag_news_coverage_masked"].astype(bool) \
-                if "lag_news_coverage_masked" in asset_data else pd.Series(False, index=asset_data.index)
-            clean = asset_data.loc[~coverage_gap].dropna(subset=[target, *all_features]).copy()
             for fold in folds:
+                # Fold-local surprise computation deliberately stops at the
+                # final test date, preventing later outer-test observations
+                # from contributing to a trailing baseline.
+                fold_data = _add_fold_news_surprises(
+                    asset_data.loc[asset_data["date"] <= fold.test_dates.max()]
+                )
+                coverage_gap = fold_data["lag_news_coverage_masked"].astype(bool) \
+                    if "lag_news_coverage_masked" in fold_data else pd.Series(False, index=fold_data.index)
+                # Keep a common sample for all active models for paired tests,
+                # while never treating a masked source outage as zero news.
+                clean = fold_data.loc[~coverage_gap].dropna(subset=[target, *static_features, *all_features]).copy()
                 train = clean.loc[clean["date"].isin(fold.train_dates)]
                 test = clean.loc[clean["date"].isin(fold.test_dates)]
                 if len(train) < 20 or len(test) < 2:
@@ -290,6 +352,11 @@ def _prediction_rows(data: pd.DataFrame, folds: list[Fold], specs: dict[str, Mod
                 historical_mean = float(train[target].mean())
                 actual = test[target].to_numpy(dtype=float)
                 actual_direction = (actual > 0).astype(int)
+                # Regime reporting reflects every included sanctions release.
+                # M2 remains asset-targeted because this field is not part of
+                # ``SANCTION_MODEL_FEATURES``.
+                event_source = test["lag_ev_sanctions_event_5d"] if "lag_ev_sanctions_event_5d" in test else pd.Series(0.0, index=test.index)
+                event_week = pd.to_numeric(event_source, errors="coerce").fillna(0).gt(0)
                 for item in available:
                     prediction, probability, direction = _fit_predictions(
                         train, test, target, item, rng, shuffle_labels, shuffle_features
@@ -309,6 +376,7 @@ def _prediction_rows(data: pd.DataFrame, folds: list[Fold], specs: dict[str, Mod
                             "pred_probability": probability[position],
                             "pred_direction": direction[position],
                             "historical_mean": historical_mean,
+                            "regime": "sanctions_event_week" if event_week.iloc[position] else "non_event_week",
                         })
     return pd.DataFrame(rows)
 
@@ -446,6 +514,19 @@ def _leakage_summary(predictions: pd.DataFrame, check: str, tolerance: float) ->
     ]]
 
 
+def summarize_regime_metrics(predictions: pd.DataFrame) -> pd.DataFrame:
+    """Report matched OOS performance in targeted sanctions-event versus other weeks."""
+    if predictions.empty or "regime" not in predictions:
+        return pd.DataFrame()
+    parts = []
+    for regime, frame in predictions.groupby("regime", sort=True):
+        summary = summarize_metrics(frame, bootstrap_reps=0)
+        if not summary.empty:
+            summary.insert(5, "regime", regime)
+            parts.append(summary)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def run_walk_forward(panel: pd.DataFrame, horizons: Iterable[int] = (1, 5),
                      initial_train: int = 504, test_step: int = 21, embargo: int = 5,
                      final_holdout: int = 63, include_final: bool = False,
@@ -467,6 +548,7 @@ def run_walk_forward(panel: pd.DataFrame, horizons: Iterable[int] = (1, 5),
     specs = model_specs(data)
     predictions = _prediction_rows(data, splits, specs, horizons, random_state)
     metrics = summarize_metrics(predictions, bootstrap_reps, bootstrap_block_size, random_state)
+    regime_metrics = summarize_regime_metrics(predictions)
     unavailable = _unavailable_metric_rows(data, specs, horizons)
     if not unavailable.empty:
         metrics = pd.concat([metrics, unavailable], ignore_index=True, sort=False) if not metrics.empty else unavailable
@@ -486,7 +568,10 @@ def run_walk_forward(panel: pd.DataFrame, horizons: Iterable[int] = (1, 5),
     leakage = pd.concat(nonempty, ignore_index=True) if nonempty else pd.DataFrame()
     if not leakage.empty and not leakage["passes"].all():
         log.warning("A shuffled leakage check exceeded its majority-rate tolerance; inspect the results.")
-    return EvaluationResult(metrics=metrics, predictions=predictions, leakage=leakage, splits=splits)
+    return EvaluationResult(
+        metrics=metrics, predictions=predictions, leakage=leakage,
+        regime_metrics=regime_metrics, splits=splits,
+    )
 
 
 def _newey_west_mean_variance(values: np.ndarray, lags: int) -> float:

@@ -32,9 +32,27 @@ GDELT_BASE_COLS = [
     "news_english_share", "news_sanctions_share", "news_military_share",
     "news_armedconflict_share", "news_env_oil_share", "news_env_naturalgas_share",
 ]
-NEWS_COLS = [*SENTIMENT_COLS, *GDELT_BASE_COLS, "news_count_roll3", "news_tone_roll3"]
+TOPIC_NEWS_COLS = [
+    column
+    for topic in ("defence", "conflict", "energy", "sanctions")
+    for column in (f"news_{topic}_count", f"news_{topic}_tone")
+]
+SECTOR_NEWS_COLS = ["news_sector_tone", "news_sector_count", "news_sector_share"]
+ALIGN_NEWS_COLS = [*GDELT_BASE_COLS, *TOPIC_NEWS_COLS]
+NEWS_COLS = [*SENTIMENT_COLS, *GDELT_BASE_COLS, *TOPIC_NEWS_COLS, *SECTOR_NEWS_COLS,
+             "news_count_roll3", "news_tone_roll3"]
 NEWS_COVERAGE_COLS = ["news_coverage_observed", "news_coverage_masked", "news_coverage_run_days"]
-SANCTION_COLS = ["ev_n", "ev_tight", "ev_ease", "ev_designated", "ev_tight_5d", "ev_days_since"]
+SANCTION_COLS = [
+    "ev_targeted_n", "ev_tightening", "ev_easing",
+    "ev_targeted_3d", "ev_targeted_5d",
+    "ev_tightening_3d", "ev_tightening_5d", "ev_tightening_3d_decay", "ev_tightening_5d_decay",
+    "ev_easing_3d", "ev_easing_5d", "ev_easing_3d_decay", "ev_easing_5d_decay",
+    "ev_days_since_tightening",
+]
+# These fields are deliberately excluded from ``SANCTION_COLS`` and from the
+# M2 model.  They mark all included sanctions-release weeks for conditional
+# reporting; an untagged release must not become an asset-specific predictor.
+REGIME_EVENT_COLS = ["ev_sanctions_event_n", "ev_sanctions_event_5d"]
 
 
 def load_news_features(path: str | Path | None = None) -> pd.DataFrame | None:
@@ -63,33 +81,68 @@ def load_sentiment(path: str | Path | None = None) -> pd.DataFrame | None:
     return load_news_features(path)
 
 
-def _event_features(index: pd.DatetimeIndex, events: pd.DataFrame) -> pd.DataFrame:
-    """Sanctions features per trading day for one asset."""
-    if events.empty:
-        daily = pd.DataFrame(0.0, index=index, columns=["ev_n", "ev_tight", "ev_ease"])
+def _targeted_events(events: pd.DataFrame, asset: str) -> pd.DataFrame:
+    """Retain only reviewed event tags that match an asset's economic sector."""
+    sectors = set(config.SANCTIONS_ASSET_SECTORS.get(asset, ()))
+    if events.empty or not sectors or "sector_tags" not in events:
+        return events.iloc[0:0].copy()
+    mask = events["sector_tags"].fillna("").astype(str).map(
+        lambda value: bool({part.strip().lower() for part in value.split(";") if part.strip()} & sectors)
+    )
+    return events.loc[mask].copy()
+
+
+def _decayed_event_sum(values: pd.Series, window: int, half_life: float = 2.0) -> pd.Series:
+    """Causal exponentially decayed event history, with today's weight equal to one."""
+    return sum(
+        (0.5 ** (lag / half_life)) * values.shift(lag).fillna(0.0)
+        for lag in range(int(window))
+    )
+
+
+def _event_features(index: pd.DatetimeIndex, events: pd.DataFrame, asset: str) -> pd.DataFrame:
+    """Targeted, direction-separated sanctions features per asset trading day."""
+    included = events.copy()
+    if "include" in included:
+        include = included["include"]
+        included = included.loc[
+            pd.to_numeric(include, errors="coerce").eq(1)
+            | include.astype("string").str.strip().str.lower().isin({"true", "yes", "y"})
+        ]
+    if included.empty:
+        regime = pd.DataFrame(0.0, index=index, columns=REGIME_EVENT_COLS)
     else:
-        events = events.assign(
-            tightening=events["tightening"].astype(int),
-            easing=events["easing"].astype(int),
+        regime = included.groupby("event_day").agg(
+            ev_sanctions_event_n=("event_id", "count")
+        ).reindex(index).fillna(0.0)
+        regime["ev_sanctions_event_5d"] = regime["ev_sanctions_event_n"].rolling(5, min_periods=1).sum()
+
+    selected = _targeted_events(included, asset)
+    if selected.empty:
+        daily = pd.DataFrame(0.0, index=index, columns=["ev_targeted_n", "ev_tightening", "ev_easing"])
+    else:
+        selected = selected.assign(
+            tightening=pd.to_numeric(selected["tightening"], errors="coerce").fillna(0).astype(int),
+            easing=pd.to_numeric(selected["easing"], errors="coerce").fillna(0).astype(int),
         )
-        aggregations = {
-            "ev_n": ("event_id", "count"),
-            "ev_tight": ("tightening", "sum"),
-            "ev_ease": ("easing", "sum"),
-        }
-        # A missing designation count means "not collected", not zero.  Only
-        # model the count when every event in this asset's feature input has a
-        # recorded value (normally after a deliberate --deep source refresh).
-        if "n_designated" in events and events["n_designated"].notna().all():
-            aggregations["ev_designated"] = ("n_designated", "sum")
-        daily = events.groupby("event_day").agg(**aggregations)
-        daily = daily.reindex(index).fillna(0.0)
-    daily["ev_tight_5d"] = daily["ev_tight"].rolling(5, min_periods=1).sum()
+        daily = selected.groupby("event_day").agg(
+            ev_targeted_n=("event_id", "count"),
+            ev_tightening=("tightening", "sum"),
+            ev_easing=("easing", "sum"),
+        ).reindex(index).fillna(0.0)
+    for direction in ("targeted", "tightening", "easing"):
+        source = daily[f"ev_{direction}_n"] if direction == "targeted" else daily[f"ev_{direction}"]
+        for window in (3, 5):
+            daily[f"ev_{direction}_{window}d"] = source.rolling(window, min_periods=1).sum()
+            if direction != "targeted":
+                daily[f"ev_{direction}_{window}d_decay"] = _decayed_event_sum(source, window)
     positions = np.arange(len(daily), dtype=float)
-    last_event = pd.Series(np.where(daily["ev_n"].values > 0, positions, np.nan), index=index).ffill()
-    daily["ev_days_since"] = (positions - last_event.values)
-    daily["ev_days_since"] = daily["ev_days_since"].fillna(30).clip(upper=30)
-    return daily
+    last_tightening = pd.Series(
+        np.where(daily["ev_tightening"].values > 0, positions, np.nan), index=index
+    ).ffill()
+    daily["ev_days_since_tightening"] = (positions - last_tightening.values)
+    daily["ev_days_since_tightening"] = daily["ev_days_since_tightening"].fillna(30).clip(upper=30)
+    return daily.join(regime).reindex(columns=[*SANCTION_COLS, *REGIME_EVENT_COLS], fill_value=0.0)
 
 
 def _aggregate_news_by_date(news: pd.DataFrame) -> pd.DataFrame:
@@ -124,10 +177,54 @@ def _aggregate_news_by_date(news: pd.DataFrame) -> pd.DataFrame:
     return data.groupby("date", sort=True).agg(aggregations)
 
 
+def _asset_news_calendar(news: pd.DataFrame, asset: str) -> pd.DataFrame:
+    """Choose the US or XETRA daily series before mapping it to trading dates."""
+    selected = news.copy()
+    if "ticker" in selected.columns:
+        selected = selected[selected["ticker"].astype(str).str.upper() == asset.upper()]
+    if asset != "RHM" or "eu_news_tone" not in selected:
+        return selected
+    european = [column for column in selected if column.startswith("eu_")]
+    calendar = selected.loc[:, ["date", *european]].rename(
+        columns={column: column.removeprefix("eu_") for column in european}
+    )
+    return calendar
+
+
+def _add_sector_news_features(aligned: pd.DataFrame, asset: str) -> pd.DataFrame:
+    """Form one asset-targeted V2Tone stream from its configured topic groups."""
+    out = aligned.copy()
+    topics = config.NEWS_ASSET_TOPICS.get(asset, ())
+    count_columns = [f"news_{topic}_count" for topic in topics if f"news_{topic}_count" in out]
+    tone_columns = [f"news_{topic}_tone" for topic in topics if f"news_{topic}_tone" in out]
+    masked = out["news_coverage_masked"].astype(bool) if "news_coverage_masked" in out else pd.Series(False, index=out.index)
+    if not count_columns or not tone_columns:
+        out["news_sector_tone"] = np.nan if masked.any() else 0.0
+        out["news_sector_count"] = np.nan if masked.any() else 0.0
+        out["news_sector_share"] = np.nan if masked.any() else 0.0
+        return out
+    counts = out[count_columns].apply(pd.to_numeric, errors="coerce")
+    tone = out[tone_columns].apply(pd.to_numeric, errors="coerce")
+    # Topic groups can overlap (for example military/conflict).  Use the
+    # largest topic count for volume and a count-weighted tone for direction.
+    volume = counts.max(axis=1)
+    numerator = sum(
+        out[f"news_{topic}_count"] * out[f"news_{topic}_tone"]
+        for topic in topics
+        if f"news_{topic}_count" in out and f"news_{topic}_tone" in out
+    )
+    weight = counts.sum(axis=1)
+    out["news_sector_tone"] = (numerator / weight.replace(0, np.nan)).fillna(0.0)
+    out["news_sector_count"] = volume.fillna(0.0)
+    out["news_sector_share"] = (volume / out["news_count"].replace(0, np.nan)).fillna(0.0)
+    out.loc[masked, SECTOR_NEWS_COLS] = np.nan
+    return out
+
+
 def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | None,
                                  asset: str) -> pd.DataFrame:
-    """Map available calendar dates to an asset's next actual trading session."""
-    empty = pd.DataFrame(0.0, index=index, columns=GDELT_BASE_COLS)
+    """Map the asset's exchange-specific available news to trading sessions."""
+    empty = pd.DataFrame(0.0, index=index, columns=ALIGN_NEWS_COLS)
     for column in NEWS_COVERAGE_COLS:
         empty[column] = False if column != "news_coverage_run_days" else 0
     if news is None or news.empty or index.empty:
@@ -135,18 +232,16 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
         empty["sent_roll3"] = 0.0
         empty["news_count_roll3"] = 0.0
         empty["news_tone_roll3"] = 0.0
-        return empty
+        return _add_sector_news_features(empty, asset)
 
-    selected = news.copy()
-    if "ticker" in selected.columns:
-        selected = selected[selected["ticker"].astype(str).str.upper() == asset.upper()]
+    selected = _asset_news_calendar(news, asset)
     daily = _aggregate_news_by_date(selected)
     if daily.empty:
         empty["sent"] = 0.0
         empty["sent_roll3"] = 0.0
         empty["news_count_roll3"] = 0.0
         empty["news_tone_roll3"] = 0.0
-        return empty
+        return _add_sector_news_features(empty, asset)
 
     valid = daily.index.searchsorted(index.min(), side="left")
     daily = daily.iloc[valid:]
@@ -176,7 +271,7 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
         aligned["news_coverage_observed"] = daily["news_coverage_observed"].reindex(index).fillna(0).astype(float).gt(0)
     if "news_coverage_run_days" in daily:
         aligned["news_coverage_run_days"] = daily["news_coverage_run_days"].reindex(index).fillna(0)
-    for column in GDELT_BASE_COLS:
+    for column in ALIGN_NEWS_COLS:
         if column in daily:
             values = daily[column].reindex(index)
             aligned[column] = values.where(masked, values.fillna(0.0))
@@ -194,7 +289,7 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
     aligned["sent_roll3"] = aligned["sent"].rolling(3, min_periods=3).mean()
     aligned["news_count_roll3"] = aligned["news_count"].rolling(3, min_periods=3).sum()
     aligned["news_tone_roll3"] = aligned["news_tone"].rolling(3, min_periods=3).mean()
-    return aligned
+    return _add_sector_news_features(aligned, asset)
 
 
 def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.DataFrame | None,
@@ -233,7 +328,7 @@ def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.Dat
             frame["fwd5"] = series.shift(-5) / series - 1
 
             events = aligned_events[aligned_events["asset"] == asset].dropna(subset=["event_day"])
-            frame = frame.join(_event_features(frame.index, events))
+            frame = frame.join(_event_features(frame.index, events, asset))
             if news is not None:
                 aligned_news = _align_news_to_trading_days(frame.index, news, asset)
                 columns = [*NEWS_COLS, *NEWS_COVERAGE_COLS] if has_gdelt_features else SENTIMENT_COLS

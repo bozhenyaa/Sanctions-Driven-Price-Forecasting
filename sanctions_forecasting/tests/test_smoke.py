@@ -162,6 +162,50 @@ def test_unknown_designation_counts_are_not_misrepresented_as_zero():
     assert "ev_designated" not in fm.feature_sets(panel)["price+sanctions"]
 
 
+def test_targeted_sanctions_are_directional_and_persistent():
+    index = pd.bdate_range("2022-03-14", periods=6)
+    events = pd.DataFrame({
+        "event_id": ["defence-tightening", "energy-easing"],
+        "event_day": [index[1], index[1]],
+        "sector_tags": ["defence", "energy"],
+        "tightening": [True, False],
+        "easing": [False, True],
+    })
+
+    features = fm._event_features(index, events, "LMT")
+
+    # LMT receives its defence tightening, but never BRENT's energy easing.
+    assert features.loc[index[1], "ev_tightening"] == 1
+    assert features.loc[index[1], "ev_easing"] == 0
+    assert features.loc[index[1], "ev_targeted_n"] == 1
+    assert features.loc[index[3], "ev_tightening_3d"] == 1
+    assert features.loc[index[3], "ev_tightening_3d_decay"] > 0
+    assert features.loc[index[5], "ev_tightening_5d"] == 1
+    # Both releases remain available to the regime report, without leaking
+    # the unrelated energy release into LMT's M2 predictors.
+    assert features.loc[index[1], "ev_sanctions_event_n"] == 2
+    assert features.loc[index[3], "ev_sanctions_event_5d"] == 2
+
+
+def test_rhm_uses_european_close_calendar_for_sector_news():
+    index = pd.DatetimeIndex([pd.Timestamp("2022-03-01"), pd.Timestamp("2022-03-02")])
+    news = pd.DataFrame({
+        "date": [pd.Timestamp("2022-03-01")],
+        "news_count": [10.0], "news_tone": [5.0],
+        "news_defence_count": [10.0], "news_defence_tone": [5.0],
+        "news_coverage_masked": [False],
+        "eu_news_count": [10.0], "eu_news_tone": [-5.0],
+        "eu_news_defence_count": [10.0], "eu_news_defence_tone": [-5.0],
+        "eu_news_coverage_masked": [False],
+    })
+
+    rhm = fm._align_news_to_trading_days(index, news, "RHM")
+    lmt = fm._align_news_to_trading_days(index, news, "LMT")
+
+    assert rhm.loc[index[0], "news_sector_tone"] == -5.0
+    assert lmt.loc[index[0], "news_sector_tone"] == 5.0
+
+
 def test_news_panel_excludes_dates_before_the_news_corpus_begins():
     prices = synthetic_prices()
     empty_events = pd.DataFrame(columns=["event_id", "asset", "event_day", "tightening", "easing", "n_designated"])
@@ -192,6 +236,9 @@ def test_news_coverage_gap_remains_missing_after_trading_day_alignment():
         "news_coverage_masked": False,
     })
     gap = news["date"].between(pd.Timestamp("2022-03-10"), pd.Timestamp("2022-03-15"))
+    news["news_sector_tone"] = news["news_tone"]
+    news["news_sector_count"] = news["news_count"]
+    news["news_sector_share"] = 1.0
     news.loc[gap, [column for column in news if column.startswith("news_") and column != "news_coverage_masked"]] = np.nan
     news.loc[gap, "sentiment"] = np.nan
     news.loc[gap, "news_coverage_masked"] = True
