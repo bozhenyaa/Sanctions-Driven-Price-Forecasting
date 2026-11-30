@@ -8,6 +8,7 @@ following calendar day, so model features cannot see after-close articles.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Iterable, Sequence
@@ -15,6 +16,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pandas as pd
+
+
+log = logging.getLogger(__name__)
 
 
 TONE_COLUMNS = (
@@ -36,6 +40,13 @@ DEFAULT_THEMES = (
     "TAX_WEAPONS_GUN", "TAX_WEAPONS_BOMB", "WB_549_OIL_AND_GAS_SYSTEMS",
     "POLITICAL_TURMOIL",
 )
+
+RAW_GDELT_COLUMNS = {"DATE", "V2Tone", "V2Themes", "SourceCommonName", "DocumentIdentifier"}
+PREPARED_GDELT_COLUMNS = {
+    "GKGRECORDID", "SourceCommonName", "DocumentIdentifier", "ts_utc", "ts_ny",
+    *TONE_COLUMNS, "original_english",
+}
+SUPPORTED_NEWS_SUFFIXES = {".csv", ".parquet"}
 
 
 def _unique(values: Sequence[str] | None) -> list[str]:
@@ -68,6 +79,29 @@ def _parse_gkg_dates(values: pd.Series) -> pd.Series:
         text.str.extract(r"(\d{14})", expand=False),
         format="%Y%m%d%H%M%S", utc=True, errors="coerce",
     )
+
+
+def _deduplicate_articles(articles: pd.DataFrame) -> pd.DataFrame:
+    """De-duplicate canonical article rows by URL, with a stable ID fallback."""
+    if articles.empty:
+        return articles.copy()
+    fallback = articles["article_id"].fillna("").astype("string").replace("", pd.NA)
+    fallback = fallback.fillna(pd.Series([f"row-{i}" for i in articles.index], index=articles.index))
+    key = articles["url"].mask(
+        articles["url"].isna() | articles["url"].astype("string").str.strip().eq(""),
+        "gkg:" + fallback.astype("string"),
+    )
+    return articles.assign(_dedupe_key=key).drop_duplicates("_dedupe_key", keep="first").drop(columns="_dedupe_key")
+
+
+def _assign_available_date(articles: pd.DataFrame, close_hour: int) -> pd.DataFrame:
+    """Apply the no-look-ahead market-close rule to canonical article rows."""
+    local_naive = articles["ts_ny"].dt.tz_localize(None)
+    articles = articles.copy()
+    articles["available_date"] = local_naive.dt.normalize()
+    # At the close is treated as unavailable for that closing-price feature.
+    articles.loc[local_naive.dt.hour.ge(int(close_hour)), "available_date"] += pd.Timedelta(days=1)
+    return articles
 
 
 def _empty_articles(themes: Sequence[str]) -> pd.DataFrame:
@@ -150,21 +184,88 @@ def clean_gdelt_articles(
         valid &= pd.DataFrame(flags, index=raw.index).any(axis=1)
     articles = articles.loc[valid].copy()
 
-    # Do not collapse every missing URL into one article: GKG id is a useful
-    # fallback, and source-row position is the last-resort unique key.
-    fallback = article_id.fillna("").replace("", pd.NA)
-    fallback = fallback.fillna(pd.Series([f"row-{i}" for i in range(len(raw))], index=raw.index))
-    dedupe_key = articles["url"].mask(
-        articles["url"].isna() | articles["url"].eq(""),
-        "gkg:" + fallback.loc[articles.index].astype("string"),
-    )
-    articles["_dedupe_key"] = dedupe_key
-    articles = articles.drop_duplicates("_dedupe_key", keep="first").drop(columns="_dedupe_key")
+    articles = _deduplicate_articles(articles)
+    articles = _assign_available_date(articles, close_hour)
+    return articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
 
-    local_naive = articles["ts_ny"].dt.tz_localize(None)
-    articles["available_date"] = local_naive.dt.normalize()
-    # At the close is treated as unavailable for that closing-price feature.
-    articles.loc[local_naive.dt.hour.ge(int(close_hour)), "available_date"] += pd.Timedelta(days=1)
+
+def clean_prepared_gdelt_articles(
+    prepared: pd.DataFrame,
+    sources: Sequence[str] | None = None,
+    themes: Sequence[str] | None = None,
+    market_tz: str = "America/New_York",
+    close_hour: int = 16,
+    min_words: int = 100,
+    require_any_theme: bool = True,
+) -> pd.DataFrame:
+    """Adapt the project's pre-cleaned GDELT Parquet table to canonical articles.
+
+    ``data/manual/Data_news.parquet`` was created by the team's 2022--2026
+    notebook.  It already has parsed tone values and New York timestamps, but
+    it no longer contains raw ``DATE``, ``V2Tone``, or ``V2Themes`` fields.
+    This adapter therefore validates its own schema, reapplies the configured
+    source/word-count filters, and derives availability with the same close
+    rule used for raw GDELT CSV exports.
+    """
+    if not 0 <= int(close_hour) <= 23:
+        raise ValueError("close_hour must be between 0 and 23")
+    if min_words < 0:
+        raise ValueError("min_words must not be negative")
+    selected_sources = _unique(DEFAULT_SOURCES if sources is None else sources)
+    selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
+    if prepared.empty:
+        return _empty_articles(selected_themes)
+
+    missing = sorted(PREPARED_GDELT_COLUMNS - set(prepared.columns))
+    if missing:
+        raise ValueError(
+            "Prepared GDELT input is missing required columns: " + ", ".join(missing)
+        )
+
+    data = prepared.copy()
+    ts_utc = pd.to_datetime(data["ts_utc"], utc=True, errors="coerce")
+    # Reading timezone-aware Parquet values through UTC works for both native
+    # timestamp columns and the mixed-offset strings present in older exports.
+    ts_ny = pd.to_datetime(data["ts_ny"], utc=True, errors="coerce").dt.tz_convert(market_tz)
+    article_id = data["GKGRECORDID"].astype("string")
+    articles = pd.DataFrame({
+        "article_id": article_id,
+        "source": data["SourceCommonName"].map(_normalise_source).astype("string"),
+        "url": data["DocumentIdentifier"].astype("string").str.strip(),
+        "themes": pd.Series(pd.NA, index=data.index, dtype="string"),
+        "ts_utc": ts_utc,
+        "ts_ny": ts_ny,
+    }, index=data.index)
+    articles = pd.concat(
+        [articles, data.loc[:, list(TONE_COLUMNS)].apply(pd.to_numeric, errors="coerce")], axis=1
+    )
+    articles["original_english"] = data["original_english"].fillna(False).astype(bool)
+
+    available_flags = []
+    missing_flags = []
+    for theme in selected_themes:
+        flag = theme_flag_name(theme)
+        if flag not in data.columns:
+            missing_flags.append(theme)
+            continue
+        articles[flag] = data[flag].fillna(False).astype(bool)
+        available_flags.append(flag)
+    if missing_flags:
+        log.warning(
+            "Prepared GDELT input has no stored flags for: %s; those theme features will be omitted.",
+            ", ".join(missing_flags),
+        )
+    if require_any_theme and not available_flags:
+        raise ValueError("Prepared GDELT input has no configured theme-flag columns.")
+
+    valid = articles["ts_utc"].notna() & articles["ts_ny"].notna() & articles["word_count"].ge(min_words)
+    if selected_sources:
+        valid &= articles["source"].isin(selected_sources)
+    if require_any_theme:
+        valid &= articles[available_flags].any(axis=1)
+    articles = articles.loc[valid].copy()
+    articles = _deduplicate_articles(articles)
+    articles = _assign_available_date(articles, close_hour)
     return articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
 
 
@@ -212,23 +313,46 @@ def aggregate_daily_news(articles: pd.DataFrame, themes: Sequence[str] | None = 
     return daily.reindex(columns=[*base, *(column for column in daily.columns if column not in base)])
 
 
-def discover_gdelt_csvs(inputs: str | Path | Iterable[str | Path]) -> list[Path]:
-    """Find GDELT CSV exports from files, folders, or a mixture of both."""
+def discover_news_files(inputs: str | Path | Iterable[str | Path]) -> list[Path]:
+    """Find supported raw or prepared news inputs from files or folders."""
     values = [inputs] if isinstance(inputs, (str, Path)) else list(inputs)
     found: list[Path] = []
     for value in values:
         path = Path(value)
         if path.is_dir():
-            found.extend(path.rglob("*.csv"))
-        elif path.suffix.lower() == ".csv":
+            found.extend(candidate for candidate in path.rglob("*")
+                         if candidate.is_file() and candidate.suffix.lower() in SUPPORTED_NEWS_SUFFIXES)
+        elif path.is_file() and path.suffix.lower() in SUPPORTED_NEWS_SUFFIXES:
             found.append(path)
+        elif path.suffix.lower() in SUPPORTED_NEWS_SUFFIXES:
+            raise FileNotFoundError(f"News input does not exist: {path}")
         else:
-            raise ValueError(f"GDELT input must be a CSV file or directory: {path}")
+            raise ValueError(f"News input must be a CSV or Parquet file, or a directory: {path}")
     return sorted(set(found), key=lambda item: str(item).lower())
 
 
+def discover_gdelt_csvs(inputs: str | Path | Iterable[str | Path]) -> list[Path]:
+    """Compatibility helper returning only raw GDELT CSV exports."""
+    return [path for path in discover_news_files(inputs) if path.suffix.lower() == ".csv"]
+
+
+def _read_news_file(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path, low_memory=False)
+    try:
+        return pd.read_parquet(path)
+    except (ImportError, ValueError) as error:
+        message = str(error).lower()
+        if "pyarrow" in message or "fastparquet" in message or isinstance(error, ImportError):
+            raise RuntimeError(
+                f"Reading Parquet news input requires pyarrow. Install dependencies with "
+                f"`pip install -r requirements.txt` and retry: {path}"
+            ) from error
+        raise
+
+
 def load_gdelt_csvs(inputs: str | Path | Iterable[str | Path]) -> pd.DataFrame:
-    """Read all provided exports; an empty directory gives an empty table."""
+    """Read raw GDELT CSV exports; retained for external callers."""
     files = discover_gdelt_csvs(inputs)
     return pd.concat([pd.read_csv(path, low_memory=False) for path in files], ignore_index=True) if files else pd.DataFrame()
 
@@ -238,13 +362,61 @@ def prepare_gdelt_news(
     themes: Sequence[str] | None = None, market_tz: str = "America/New_York",
     close_hour: int = 16, min_words: int = 100, require_any_theme: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Turn bronze GDELT files into ``(silver_articles, gold_daily_features)``."""
+    """Turn raw CSV or prepared Parquet GDELT files into canonical news tables."""
     selected_themes = _unique(DEFAULT_THEMES if themes is None else themes)
-    raw = load_gdelt_csvs(inputs)
-    if raw.empty:
+    files = discover_news_files(inputs)
+    if not files:
         return _empty_articles(selected_themes), _empty_daily(selected_themes)
-    articles = clean_gdelt_articles(raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme)
+
+    parts: list[pd.DataFrame] = []
+    for path in files:
+        raw = _read_news_file(path)
+        if raw.empty:
+            log.warning("News input is empty and will be ignored: %s", path)
+            continue
+        if RAW_GDELT_COLUMNS.issubset(raw.columns):
+            parts.append(clean_gdelt_articles(
+                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme
+            ))
+        elif PREPARED_GDELT_COLUMNS.issubset(raw.columns):
+            parts.append(clean_prepared_gdelt_articles(
+                raw, sources, selected_themes, market_tz, close_hour, min_words, require_any_theme
+            ))
+        else:
+            raise ValueError(
+                f"Unsupported news schema in {path}. Expected raw GDELT fields "
+                f"({', '.join(sorted(RAW_GDELT_COLUMNS))}) or prepared GDELT fields "
+                f"({', '.join(sorted(PREPARED_GDELT_COLUMNS))})."
+            )
+    if not parts:
+        return _empty_articles(selected_themes), _empty_daily(selected_themes)
+    articles = _deduplicate_articles(pd.concat(parts, ignore_index=True))
+    articles = articles.sort_values(["available_date", "ts_ny", "url"], kind="stable").reset_index(drop=True)
     return articles, aggregate_daily_news(articles, selected_themes)
+
+
+def audit_daily_news(daily: pd.DataFrame, start, end) -> pd.DataFrame:
+    """Summarise usable daily-news coverage for an analysis window."""
+    data = daily.copy()
+    if "date" not in data.columns:
+        raise ValueError("Daily news table must contain a date column.")
+    data["date"] = pd.to_datetime(data["date"], errors="coerce").dt.normalize()
+    data = data.loc[data["date"].notna()].copy()
+    start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+    in_window = data[data["date"].between(start, end)]
+    first = data["date"].min() if not data.empty else pd.NaT
+    last = data["date"].max() if not data.empty else pd.NaT
+    return pd.DataFrame([{
+        "analysis_start": start.date(),
+        "analysis_end": end.date(),
+        "first_news_date": first.date() if pd.notna(first) else None,
+        "last_news_date": last.date() if pd.notna(last) else None,
+        "days_before_first_news": max(0, int((first - start).days)) if pd.notna(first) else None,
+        "days_after_last_news": max(0, int((end - last).days)) if pd.notna(last) else None,
+        "days_with_news": int(len(in_window)),
+        "articles": int(in_window["news_count"].sum()) if "news_count" in in_window else None,
+        "has_window_coverage": bool(not in_window.empty),
+    }])
 
 
 def write_news_tables(articles: pd.DataFrame, daily: pd.DataFrame, articles_path: str | Path,

@@ -142,3 +142,48 @@ def test_event_study_detects_planted_effect_and_models_run():
 def test_price_audit():
     audit = px.audit_prices(synthetic_prices())
     assert {"ticker", "missing_pct", "days_over_10pct"} <= set(audit.columns)
+
+
+def test_unknown_designation_counts_are_not_misrepresented_as_zero():
+    prices = synthetic_prices()
+    event_day = pd.Timestamp("2022-03-15")
+    unknown_count_event = pd.DataFrame({
+        "event_id": ["OFAC-unknown"],
+        "asset": ["LMT"],
+        "event_day": [event_day],
+        "tightening": [True],
+        "easing": [False],
+        "n_designated": [np.nan],
+    })
+
+    panel = fm.build_panel(prices, unknown_count_event, None, "2022-03-01", "2022-03-31")
+
+    assert "ev_designated" not in panel.columns
+    assert "ev_designated" not in fm.feature_sets(panel)["price+sanctions"]
+
+
+def test_news_panel_excludes_dates_before_the_news_corpus_begins():
+    prices = synthetic_prices()
+    empty_events = pd.DataFrame(columns=["event_id", "asset", "event_day", "tightening", "easing", "n_designated"])
+    news = pd.DataFrame({"date": [pd.Timestamp("2022-03-15")], "sentiment": [0.2]})
+
+    panel = fm.build_panel(prices, empty_events, news, "2022-03-01", "2022-03-31")
+
+    assert panel.index.min() >= pd.Timestamp("2022-03-15")
+
+
+def test_event_coverage_audit_reports_missing_authority_metadata():
+    events = pd.DataFrame({
+        "authority": ["OFAC"],
+        "date": ["2022-03-01"],
+        "url": [""],
+        "sector_tags": [""],
+        "n_designated": [np.nan],
+    })
+
+    audit = ev.audit_event_coverage(events, "2022-01-01", "2022-03-31")
+    by_authority = audit.set_index("authority")
+
+    assert by_authority.loc["OFAC", "missing_source_url_pct"] == 100.0
+    assert by_authority.loc["OFAC", "missing_designation_count_pct"] == 100.0
+    assert by_authority.loc["EU", "relevant_events"] == 0

@@ -23,7 +23,7 @@ A Python-based project exploring the impact of financial news sentiment and econ
 
 The runnable pipeline and its data contract are documented in
 [`sanctions_forecasting/PIPELINE.md`](sanctions_forecasting/PIPELINE.md). The
-analysis dates, retained eight-instrument universe, Yahoo symbols, and GDELT
+analysis dates, configured instrument universe, Yahoo symbols, and GDELT
 filters are configured in [`config/config.yaml`](config/config.yaml).
 
 Data use a bronze/silver/gold layout under `data/`: source-shaped Yahoo,
@@ -31,12 +31,21 @@ GDELT, and web inputs in bronze; cleaned prices, articles, and sanctions tables
 in silver; and daily news features, model panels, quality checks, event studies,
 and model outputs in gold.
 
+The tracked `data/manual/Data_news.parquet` is an already-cleaned article-level
+GDELT input. The pipeline uses it automatically when no raw CSV export is
+available in `data/bronze/news/gdelt/`.
+
+The latest reproducible diagnostic run and its limitations are summarised in
+[`reports/RESULTS.md`](reports/RESULTS.md).
+
 ## Sprint status
 - [x] Literature and dataset review
-- [ ] Download and tokenise GDELT news
-- [ ] Build sanctions event calendar (OFAC, EU)
-- [ ] Download prices and compute returns
-- [ ] Price-only baseline model
+- [x] Ingest and aggregate GDELT news, including `Data_news.parquet`
+- [x] Download prices, compute returns, and run baseline ablations
+- [x] Add price/news/event coverage audits and offline tests
+- [ ] Complete and review the EU event calendar through the study end date
+- [x] Remove unusable `TTF_GAS` from the active price universe
+- [ ] Upgrade the single-split evaluation before drawing research conclusions
 
 ## License
 MIT

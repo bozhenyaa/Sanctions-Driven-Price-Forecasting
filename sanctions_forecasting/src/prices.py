@@ -213,3 +213,57 @@ def audit_prices(prices: pd.DataFrame) -> pd.DataFrame:
             "days_over_10pct": int((returns.abs() > 0.10).sum()),
         })
     return pd.DataFrame(rows)
+
+
+def price_coverage(prices: pd.DataFrame, assets: Sequence[str], start, end,
+                   min_coverage: float | None = None, min_observations: int | None = None) -> pd.DataFrame:
+    """Report whether each analytical asset has enough in-window price data.
+
+    The wide Yahoo table has a union of exchange trading dates, so coverage is
+    intentionally measured against the available table dates rather than a
+    single exchange calendar.  This tolerates normal holiday differences while
+    exposing unusable series such as an almost entirely missing ticker.
+    """
+    min_coverage = config.MIN_PRICE_COVERAGE if min_coverage is None else float(min_coverage)
+    min_observations = config.MIN_PRICE_OBSERVATIONS if min_observations is None else int(min_observations)
+    if not 0 < min_coverage <= 1:
+        raise ValueError("min_coverage must be in (0, 1]")
+    if min_observations < 1:
+        raise ValueError("min_observations must be positive")
+
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    window = prices.loc[(prices.index >= start) & (prices.index <= end)]
+    total_dates = len(window)
+    rows = []
+    for asset in assets:
+        values = window[asset] if asset in window.columns else pd.Series(dtype=float)
+        observations = int(values.notna().sum())
+        coverage = observations / total_dates if total_dates else 0.0
+        rows.append({
+            "asset": asset,
+            "analysis_start": start.date(),
+            "analysis_end": end.date(),
+            "available_dates": total_dates,
+            "observations": observations,
+            "coverage_pct": round(100 * coverage, 2),
+            "min_coverage_pct": round(100 * min_coverage, 2),
+            "min_observations": min_observations,
+            "usable": bool(observations >= min_observations and coverage >= min_coverage),
+        })
+    return pd.DataFrame(rows)
+
+
+def validate_price_coverage(prices: pd.DataFrame, assets: Sequence[str], start, end,
+                            min_coverage: float | None = None,
+                            min_observations: int | None = None) -> pd.DataFrame:
+    """Raise a clear error when an analytical asset cannot support modelling."""
+    coverage = price_coverage(prices, assets, start, end, min_coverage, min_observations)
+    invalid = coverage.loc[~coverage["usable"], "asset"].tolist()
+    if invalid:
+        details = coverage.loc[~coverage["usable"], ["asset", "observations", "coverage_pct"]]
+        raise ValueError(
+            "Price-quality gate failed for: " + ", ".join(invalid) + ". "
+            "Repair or explicitly exclude these instruments before modelling. "
+            f"Details: {details.to_dict(orient='records')}"
+        )
+    return coverage

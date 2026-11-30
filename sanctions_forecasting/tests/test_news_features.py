@@ -3,10 +3,17 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.news import aggregate_daily_news, clean_gdelt_articles  # noqa: E402
+from src.news import (  # noqa: E402
+    aggregate_daily_news,
+    clean_gdelt_articles,
+    clean_prepared_gdelt_articles,
+    discover_news_files,
+    prepare_gdelt_news,
+)
 
 
 def _raw_gdelt() -> pd.DataFrame:
@@ -43,6 +50,40 @@ def _raw_gdelt() -> pd.DataFrame:
                 "0,0,0,0,0,0,200",
             ],
             "TranslationInfo": [pd.NA, "", pd.NA, pd.NA, pd.NA, pd.NA],
+        }
+    )
+
+
+def _prepared_gdelt() -> pd.DataFrame:
+    """Small version of the project's already-cleaned Data_news.parquet schema."""
+    return pd.DataFrame(
+        {
+            "GKGRECORDID": ["prepared-a", "prepared-b", "duplicate-a", "too-short"],
+            "SourceCommonName": ["reuters.com", "Reuters.com", "reuters.com", "reuters.com"],
+            "DocumentIdentifier": [
+                "https://example.test/a", "https://example.test/b", "https://example.test/a", "https://example.test/short",
+            ],
+            "ts_utc": [
+                "2022-03-01T19:00:00+00:00", "2022-03-01T22:00:00+00:00",
+                "2022-03-01T23:00:00+00:00", "2022-03-01T19:00:00+00:00",
+            ],
+            # The real Parquet has mixed EST/EDT offsets, so exercise strings
+            # rather than assuming pandas receives one fixed timezone dtype.
+            "ts_ny": [
+                "2022-03-01T14:00:00-05:00", "2022-03-01T17:00:00-05:00",
+                "2022-03-01T18:00:00-05:00", "2022-03-01T14:00:00-05:00",
+            ],
+            "tone": [2.0, -1.0, 9.0, 0.0],
+            "positive": [3.0, 1.0, 1.0, 0.0],
+            "negative": [1.0, 3.0, 1.0, 0.0],
+            "polarity": [4.0, -2.0, 1.0, 0.0],
+            "activity_density": [5.0, 5.0, 1.0, 0.0],
+            "self_group_density": [6.0, 6.0, 1.0, 0.0],
+            "word_count": [150, 120, 200, 99],
+            "original_english": [True, True, True, True],
+            "is_sanctions": [True, False, True, True],
+            "is_military": [False, True, False, False],
+            "is_env_oil": [True, False, False, False],
         }
     )
 
@@ -88,3 +129,43 @@ def test_daily_news_features_are_aggregated_by_available_not_publication_date():
     assert daily["sentiment"].tolist() == daily["news_tone"].tolist()
     assert daily["news_sanctions_count"].tolist() == [1, 0]
     assert daily["news_military_count"].tolist() == [0, 1]
+
+
+def test_prepared_parquet_schema_uses_the_same_close_rule_and_aggregation():
+    articles = clean_prepared_gdelt_articles(
+        _prepared_gdelt(),
+        sources=["reuters.com"],
+        themes=["SANCTIONS", "MILITARY", "ENV_OIL"],
+        close_hour=16,
+    )
+
+    assert list(articles["url"]) == ["https://example.test/a", "https://example.test/b"]
+    assert articles["available_date"].tolist() == [pd.Timestamp("2022-03-01"), pd.Timestamp("2022-03-02")]
+    assert str(articles.loc[0, "ts_ny"].tz) == "America/New_York"
+    daily = aggregate_daily_news(articles, themes=["SANCTIONS", "MILITARY", "ENV_OIL"])
+    assert daily["news_count"].tolist() == [1, 1]
+    assert daily["news_tone"].tolist() == [2.0, -1.0]
+
+
+def test_prepared_parquet_file_is_discovered_and_loaded_without_a_real_engine(tmp_path, monkeypatch):
+    parquet = tmp_path / "Data_news.parquet"
+    csv = tmp_path / "raw.csv"
+    ignored = tmp_path / "notes.txt"
+    parquet.touch()
+    csv.touch()
+    ignored.touch()
+    assert discover_news_files(tmp_path) == [parquet, csv]
+
+    # The adapter owns format dispatch; mocking the reader keeps this test
+    # offline even before a contributor installs the declared pyarrow extra.
+    monkeypatch.setattr("src.news.pd.read_parquet", lambda _: _prepared_gdelt())
+    articles, daily = prepare_gdelt_news(
+        parquet, sources=["reuters.com"], themes=["SANCTIONS", "MILITARY", "ENV_OIL"], close_hour=16
+    )
+    assert len(articles) == 2
+    assert daily["date"].tolist() == [pd.Timestamp("2022-03-01"), pd.Timestamp("2022-03-02")]
+
+
+def test_prepared_parquet_missing_required_fields_fails_clearly():
+    with pytest.raises(ValueError, match="Prepared GDELT input is missing required columns"):
+        clean_prepared_gdelt_articles(_prepared_gdelt().drop(columns="ts_ny"))

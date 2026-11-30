@@ -65,17 +65,23 @@ def load_sentiment(path: str | Path | None = None) -> pd.DataFrame | None:
 def _event_features(index: pd.DatetimeIndex, events: pd.DataFrame) -> pd.DataFrame:
     """Sanctions features per trading day for one asset."""
     if events.empty:
-        daily = pd.DataFrame(0.0, index=index, columns=["ev_n", "ev_tight", "ev_ease", "ev_designated"])
+        daily = pd.DataFrame(0.0, index=index, columns=["ev_n", "ev_tight", "ev_ease"])
     else:
         events = events.assign(
             tightening=events["tightening"].astype(int),
             easing=events["easing"].astype(int),
-            n_designated=events["n_designated"].fillna(0),
         )
-        daily = events.groupby("event_day").agg(
-            ev_n=("event_id", "count"), ev_tight=("tightening", "sum"),
-            ev_ease=("easing", "sum"), ev_designated=("n_designated", "sum"),
-        )
+        aggregations = {
+            "ev_n": ("event_id", "count"),
+            "ev_tight": ("tightening", "sum"),
+            "ev_ease": ("easing", "sum"),
+        }
+        # A missing designation count means "not collected", not zero.  Only
+        # model the count when every event in this asset's feature input has a
+        # recorded value (normally after a deliberate --deep source refresh).
+        if "n_designated" in events and events["n_designated"].notna().all():
+            aggregations["ev_designated"] = ("n_designated", "sum")
+        daily = events.groupby("event_day").agg(**aggregations)
         daily = daily.reindex(index).fillna(0.0)
     daily["ev_tight_5d"] = daily["ev_tight"].rolling(5, min_periods=1).sum()
     positions = np.arange(len(daily), dtype=float)
@@ -159,9 +165,23 @@ def _align_news_to_trading_days(index: pd.DatetimeIndex, news: pd.DataFrame | No
 
 def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.DataFrame | None,
                 start, end, lags: int | None = None) -> pd.DataFrame:
-    """Stack retained assets into a date-indexed, model-ready gold panel."""
+    """Stack retained assets into a date-indexed, model-ready gold panel.
+
+    When news features are supplied, the whole panel is restricted to the
+    observed news-data window.  This prevents dates before the corpus begins
+    (or after it ends) from being mistaken for legitimate zero-news days and
+    keeps every ablation on the same evaluation sample.
+    """
     lags = lags or config.LAGS
     frames = []
+    panel_start, panel_end = pd.Timestamp(start), pd.Timestamp(end)
+    if news is not None and not news.empty and "date" in news.columns:
+        news_dates = pd.to_datetime(news["date"], errors="coerce").dropna().dt.normalize()
+        if not news_dates.empty:
+            panel_start = max(panel_start, news_dates.min())
+            panel_end = min(panel_end, news_dates.max())
+    if panel_end < panel_start:
+        return pd.DataFrame()
     # A legacy `date, sentiment` file remains supported, but should not be
     # labelled as a full GDELT ablation simply because zero-filled columns were
     # added for alignment.
@@ -184,7 +204,7 @@ def build_panel(prices: pd.DataFrame, aligned_events: pd.DataFrame, news: pd.Dat
                 aligned_news = _align_news_to_trading_days(frame.index, news, asset)
                 frame = frame.join(aligned_news[NEWS_COLS if has_gdelt_features else SENTIMENT_COLS])
             frame["asset"], frame["asset_type"] = asset, asset_type
-            frames.append(frame.loc[pd.Timestamp(start):pd.Timestamp(end)])
+            frames.append(frame.loc[panel_start:panel_end])
     if not frames:
         return pd.DataFrame()
     panel = pd.concat(frames)
@@ -195,15 +215,16 @@ def feature_sets(panel: pd.DataFrame, lags: int | None = None) -> dict[str, list
     """Feature-set ablations, retaining old sentiment labels for comparability."""
     lags = lags or config.LAGS
     price = [f"ret_lag{lag}" for lag in range(1, lags + 1)]
-    sets = {"price_only": price, "price+sanctions": price + SANCTION_COLS}
+    sanctions = [column for column in SANCTION_COLS if column in panel.columns]
+    sets = {"price_only": price, "price+sanctions": price + sanctions}
     if set(SENTIMENT_COLS).issubset(panel.columns):
         sets["price+sentiment"] = price + SENTIMENT_COLS
-        sets["price+sentiment+sanctions"] = price + SENTIMENT_COLS + SANCTION_COLS
+        sets["price+sentiment+sanctions"] = price + SENTIMENT_COLS + sanctions
     rich_news = [column for column in NEWS_COLS if column in panel.columns]
     # At least one GDELT-specific feature beyond the legacy sentiment pair.
     if any(column.startswith("news_") for column in rich_news):
         sets["price+gdelt_news"] = price + rich_news
-        sets["price+gdelt_news+sanctions"] = price + rich_news + SANCTION_COLS
+        sets["price+gdelt_news+sanctions"] = price + rich_news + sanctions
     return sets
 
 

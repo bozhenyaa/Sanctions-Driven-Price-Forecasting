@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -79,3 +80,19 @@ def test_cache_write_prunes_retired_instruments_without_a_download(tmp_path):
 
     assert list(prices.columns) == ["LMT"]
     assert list(stored.columns) == ["Date", "LMT"]
+
+
+def test_price_coverage_flags_an_effectively_empty_configured_asset():
+    index = pd.bdate_range("2022-03-01", periods=10)
+    prices = pd.DataFrame({"LMT": range(100, 110), "MISSING_ASSET": [None] * 9 + [50.0]}, index=index)
+
+    coverage = pipeline_prices.price_coverage(
+        prices, ["LMT", "MISSING_ASSET"], index.min(), index.max(), min_coverage=0.9, min_observations=5
+    )
+
+    assert coverage.set_index("asset").loc["LMT", "usable"]
+    assert not coverage.set_index("asset").loc["MISSING_ASSET", "usable"]
+    with pytest.raises(ValueError, match="MISSING_ASSET"):
+        pipeline_prices.validate_price_coverage(
+            prices, ["LMT", "MISSING_ASSET"], index.min(), index.max(), min_coverage=0.9, min_observations=5
+        )

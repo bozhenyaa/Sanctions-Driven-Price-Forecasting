@@ -41,14 +41,16 @@ changing pipeline logic. See [config/config.yaml](config/config.yaml).
 
 ### DL-004 - Use a fixed asset universe with market-appropriate benchmarks
 
-**Decision.** Analyse the eight instruments retained in the yfinance notebook:
+**Decision.** Analyse the seven reliable instruments retained in the active
+price universe:
 defence instruments `LMT`, `RTX`, `NOC`, `RHM` (`RHM.DE` at Yahoo), and `ITA`;
-plus commodity futures `BRENT` (`BZ=F`), `TTF_GAS` (`TTF=F`), and `WHEAT`
-(`ZW=F`). Use `SPY` for US equities, `^STOXX50E` for `RHM`, and a
+plus commodity futures `BRENT` (`BZ=F`) and `WHEAT` (`ZW=F`). Use `SPY` for US
+equities, `^STOXX50E` for `RHM`, and a
 constant-mean model for commodity futures.
 
-**Rationale.** Commodity futures do not have an obvious equity-market benchmark,
-while the German equity is compared with its regional market. See
+**Rationale.** `TTF_GAS` was removed because the configured Yahoo symbol did
+not provide usable coverage. Commodity futures do not have an obvious
+equity-market benchmark, while the German equity is compared with its regional market. See
 [config/config.yaml](config/config.yaml) and
 [event_study.py](sanctions_forecasting/src/event_study.py).
 
@@ -140,6 +142,49 @@ spot check. See [utils.py](sanctions_forecasting/src/utils.py),
 [test_smoke.py](sanctions_forecasting/tests/test_smoke.py), and
 [PIPELINE.md](sanctions_forecasting/PIPELINE.md).
 
+### DL-012 - Use the prepared GDELT Parquet input when raw exports are absent
+
+**Decision.** Treat `data/manual/Data_news.parquet` as a supported
+article-level GDELT source. Prefer raw CSV exports in `data/bronze/news/gdelt/`
+when supplied, otherwise use the tracked Parquet input and apply the same
+source, word-count, de-duplication, and market-close rules.
+
+**Rationale.** The Parquet file holds the team's multi-year cleaned news data
+and allows the news hypothesis to run without an untracked BigQuery export.
+It does not retain every raw theme flag, so missing flags are reported and
+omitted rather than inferred. See
+[news.py](sanctions_forecasting/src/news.py) and
+[PIPELINE.md](sanctions_forecasting/PIPELINE.md).
+
+### DL-013 - Fail visibly on incomplete modelling inputs
+
+**Decision.** Enforce configurable price coverage and observation thresholds
+before a normal run, require usable in-window news by default, and write
+price/news/sanctions coverage audits to gold quality outputs. Explicit CLI
+opt-outs label diagnostic partial runs.
+
+**Rationale.** Missing input data must not silently remove an asset or turn an
+unavailable feature into a zero. This exposed the unusable `TTF_GAS` series,
+which was subsequently removed, and keeps EU calendar gaps visible for repair.
+See
+[prices.py](sanctions_forecasting/src/prices.py),
+[events.py](sanctions_forecasting/src/events.py), and
+[run_pipeline.py](sanctions_forecasting/run_pipeline.py).
+
+### DL-014 - Discover EU events separately and merge only reviewed rows
+
+**Decision.** Use `update_eu_calendar.py` to crawl the official Council
+sanctions listing into a review-only candidate CSV. Only rows a reviewer marks
+`approved`, with a date and source URL, may be explicitly merged into
+`eu_events_manual.csv`.
+
+**Rationale.** The release listing is useful for discovering missing events,
+but title-only automation cannot establish research classification, materiality,
+or event timing. Keeping discovery separate from the approved calendar protects
+the event study from unreviewed false positives. See
+[update_eu_calendar.py](sanctions_forecasting/update_eu_calendar.py) and
+[sanctions_eu.py](sanctions_forecasting/src/sanctions_eu.py).
+
 ## Constraints and decisions still to make
 
 - **Interpret small samples cautiously.** Clustered events and test samples
@@ -147,3 +192,6 @@ spot check. See [utils.py](sanctions_forecasting/src/utils.py),
 - **Preserve the GDELT query evidence.** The BigQuery export and its query
   period should be kept in `data/bronze/news/gdelt/`; GDELT's processing time
   is a conservative availability proxy, not an original-publication timestamp.
+- **Complete external source coverage.** The EU calendar needs reviewed entries
+  through the study end date. The coverage audits and candidate script identify
+  gaps but cannot invent source material.

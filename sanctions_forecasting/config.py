@@ -42,6 +42,9 @@ DATA_MANUAL = DATA / "manual"       # curated source inputs (EU calendar)
 
 BRONZE_PRICES = DATA_BRONZE / "prices" / "yahoo_adjusted_close.csv"
 BRONZE_NEWS = DATA_BRONZE / "news" / "gdelt"
+MANUAL_NEWS = DATA_MANUAL / "Data_news.parquet"
+EU_CALENDAR = DATA_MANUAL / "eu_events_manual.csv"
+EU_CALENDAR_CANDIDATES = DATA_MANUAL / "eu_events_candidates.csv"
 BRONZE_WEB = DATA_BRONZE / "web"
 SILVER_PRICES = DATA_SILVER / "prices" / "prices_clean.csv"
 SILVER_RETURNS = DATA_SILVER / "prices" / "returns.csv"
@@ -67,6 +70,8 @@ START = str(ANALYSIS["start"])
 END = str(ANALYSIS["end"])
 PRICE_BUFFER_DAYS = int(ANALYSIS.get("price_history_days", 260))
 FORWARD_BUFFER_DAYS = int(ANALYSIS.get("price_forward_days", 20))
+MIN_PRICE_COVERAGE = float(ANALYSIS.get("min_price_coverage", 0.95))
+MIN_PRICE_OBSERVATIONS = int(ANALYSIS.get("min_price_observations", 60))
 PRICE_START = (date.fromisoformat(START) - timedelta(days=PRICE_BUFFER_DAYS)).isoformat()
 PRICE_END = (date.fromisoformat(END) + timedelta(days=FORWARD_BUFFER_DAYS)).isoformat()
 
@@ -150,6 +155,8 @@ TRAIN_FRAC = 0.7
 # --------------------------------------------------------------------------
 # Web scraping etiquette
 # --------------------------------------------------------------------------
-USER_AGENT = "UniversityResearchProject/0.1 (student project; contact: YOUR-EMAIL@example.com)"
+USER_AGENT = "UniversityResearchProject/0.1 (student project; contact: claudia.barco.nunez@hof-university.de)"
 REQUEST_DELAY_SECONDS = 1.0
+# Legacy one-page supplement for the main pipeline. Use
+# ``update_eu_calendar.py`` for paginated candidate discovery and review.
 COUNCIL_PAGES: list[str] = []

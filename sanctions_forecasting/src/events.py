@@ -123,11 +123,11 @@ def standardise_eu(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_events(start, end, deep: bool = False, skip_ofac: bool = False,
-                 scrape_eu: bool = False, refresh: bool = False) -> pd.DataFrame:
+                 refresh: bool = False) -> pd.DataFrame:
     frames = []
     if not skip_ofac:
         frames.append(standardise_ofac(sanctions_ofac.scrape_ofac(start, end, deep=deep, refresh=refresh)))
-    frames.append(standardise_eu(sanctions_eu.build_eu_events(start, end, scrape=scrape_eu, refresh=refresh)))
+    frames.append(standardise_eu(sanctions_eu.build_eu_events(start, end)))
     frames = [f for f in frames if not f.empty]
     if not frames:
         raise RuntimeError("No sanctions events found. Check the date range and your internet connection.")
@@ -152,6 +152,40 @@ def filter_relevant(events: pd.DataFrame) -> pd.DataFrame:
     keep = prog_ok & cat_ok & ~events["is_enforcement"] & (events["direction"] != "neutral")
     keep &= events["include"].fillna(1).astype(int) == 1
     return events[keep].copy()
+
+
+def audit_event_coverage(events: pd.DataFrame, start, end,
+                         authorities: tuple[str, ...] = ("OFAC", "EU")) -> pd.DataFrame:
+    """Expose source coverage and missing enrichment before results are interpreted.
+
+    This deliberately reports rather than fills missing values: a blank source
+    URL, sector tag, or designation count is unknown research metadata, not a
+    zero.  The audit makes incomplete authority coverage visible in gold
+    outputs so a partial calendar cannot be mistaken for a full comparison.
+    """
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    rows = []
+    for authority in authorities:
+        group = events.loc[events["authority"] == authority].copy()
+        date_values = group["date"] if "date" in group else pd.Series(index=group.index, dtype=object)
+        dates = pd.to_datetime(date_values, errors="coerce")
+        last = dates.max() if not dates.empty else pd.NaT
+        urls = group.get("url", pd.Series(index=group.index, dtype=object)).fillna("").astype(str).str.strip()
+        tags = group.get("sector_tags", pd.Series(index=group.index, dtype=object)).fillna("").astype(str).str.strip()
+        designated = pd.to_numeric(group.get("n_designated", pd.Series(index=group.index, dtype=float)), errors="coerce")
+        rows.append({
+            "authority": authority,
+            "analysis_start": start.date(),
+            "analysis_end": end.date(),
+            "relevant_events": int(len(group)),
+            "first_event_date": dates.min().date() if not dates.empty and pd.notna(dates.min()) else None,
+            "last_event_date": last.date() if pd.notna(last) else None,
+            "days_from_last_event_to_end": int((end - last).days) if pd.notna(last) else None,
+            "missing_source_url_pct": round(100 * float(urls.eq("").mean()), 2) if len(group) else 100.0,
+            "missing_sector_tags_pct": round(100 * float(tags.eq("").mean()), 2) if len(group) else 100.0,
+            "missing_designation_count_pct": round(100 * float(designated.isna().mean()), 2) if len(group) else 100.0,
+        })
+    return pd.DataFrame(rows)
 
 
 # ------------------------------------------------------------- alignment ---
